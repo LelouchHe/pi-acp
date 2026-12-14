@@ -40,6 +40,7 @@ import {
 } from './translate/pi-messages.js'
 import { toolResultToText } from './translate/pi-tools.js'
 import {
+  bashCommand,
   bashExitCode,
   bashResultText,
   bashTerminalContent,
@@ -405,8 +406,9 @@ export class PiAcpAgent implements ACPAgent {
       }
 
       if (this.deletedSessionIds.has(sessionId)) {
-        await this.stopPiProcessForDelete(sessionId, proc)
-        this.tryUnlinkSessionFile(sessionId, stored.sessionFile)
+        const stopped = await this.stopPiProcessForDelete(sessionId, proc)
+        if (stopped) this.tryUnlinkSessionFile(sessionId, stored.sessionFile)
+        else this.retainPendingSessionFile(sessionId, stored.sessionFile)
         throw RequestError.invalidParams(`Session has been deleted: ${sessionId}`)
       }
 
@@ -1301,6 +1303,7 @@ export class PiAcpAgent implements ACPAgent {
 
           if (isBash) {
             const text = bashResultText(m)
+            const command = bashCommand(toolInput) ?? bashCommand(m)
             await this.conn.sessionUpdate({
               sessionId: session.sessionId,
               update: {
@@ -1309,7 +1312,7 @@ export class PiAcpAgent implements ACPAgent {
                 title: toolName,
                 kind: 'execute',
                 status: isError ? 'failed' : 'completed',
-                rawInput: toolInput ?? (m as any)?.args ?? null,
+                rawInput: toolInput ?? (m as any)?.args ?? (command ? { command } : null),
                 content: bashTerminalContent(toolCallId),
                 _meta: bashTerminalInfoMeta(toolCallId, params.cwd)
               }
@@ -1323,6 +1326,7 @@ export class PiAcpAgent implements ACPAgent {
                 status: isError ? 'failed' : 'completed',
                 content: text
                   ? [
+                      ...bashTerminalContent(toolCallId),
                       {
                         type: 'content',
                         content: { type: 'text', text }
@@ -1413,20 +1417,22 @@ export class PiAcpAgent implements ACPAgent {
       cwd: params.cwd,
       mcpServers
     })
+    const reusedLive = session === alreadyLive
     const proc = session.proc
 
     let configuration: Awaited<ReturnType<typeof getSessionConfiguration>>
     try {
       configuration = await getSessionConfiguration(proc)
     } catch (err) {
-      if (!alreadyLive) this.closeIfCurrent(session)
+      if (!reusedLive) this.closeIfCurrent(session)
       throw err
     }
     const { configOptions, models, modes } = configuration
 
     // A live session already advertised its commands; re-sending them would make resume
-    // non-idempotent. A freshly restored session still needs them, exactly like load.
-    if (!alreadyLive) {
+    // non-idempotent. A freshly restored session (including one replacing a crashed process)
+    // still needs them, exactly like load.
+    if (!reusedLive) {
       const enableSkillCommands = getEnableSkillCommands(params.cwd)
 
       setTimeout(() => {
@@ -1536,7 +1542,11 @@ export class PiAcpAgent implements ACPAgent {
       }
     }
 
-    if (sessionFile && !this.tryUnlinkSessionFile(sessionId, sessionFile)) teardownIncomplete = true
+    if (sessionFile && !teardownIncomplete) {
+      if (!this.tryUnlinkSessionFile(sessionId, sessionFile)) teardownIncomplete = true
+    } else if (sessionFile) {
+      this.retainPendingSessionFile(sessionId, sessionFile)
+    }
 
     try {
       this.store.delete(sessionId)
@@ -1806,28 +1816,34 @@ function stripThinkingSuffix(entry: string): string {
   return entry
 }
 
-function enabledEntryMatches(entry: string, modelId: string): boolean {
-  const id = stripThinkingSuffix(entry)
-  if (!id.includes('*')) return id === modelId
-
-  const segments = id.split('/')
-  const modelSegments = modelId.split('/')
-  if (segments.length !== modelSegments.length) return false
-
-  return segments.every((segment, index) => {
-    if (segment === '*') return true
-    if (!segment.includes('*')) return segment === modelSegments[index]
-
-    const parts = segment.split('*')
-    let rest = modelSegments[index]
-    for (const part of parts) {
-      if (part === '') continue
-      const position = rest.indexOf(part)
-      if (position === -1) return false
-      rest = rest.slice(position + part.length)
+function globToRegExp(pattern: string): RegExp {
+  let source = '^'
+  for (let i = 0; i < pattern.length; i += 1) {
+    const char = pattern[i]!
+    if (char === '*') source += '.*'
+    else if (char === '?') source += '.'
+    else if (char === '[') {
+      const close = pattern.indexOf(']', i + 1)
+      if (close === -1) {
+        source += '\\['
+      } else {
+        let body = pattern.slice(i + 1, close)
+        if (body.startsWith('!')) body = `^${body.slice(1)}`
+        source += `[${body}]`
+        i = close
+      }
+    } else {
+      source += char.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
     }
-    return true
-  })
+  }
+  return new RegExp(`${source}$`, 'i')
+}
+
+function enabledEntryMatches(entry: string, modelId: string): boolean {
+  const regex = globToRegExp(stripThinkingSuffix(entry))
+  const slash = modelId.indexOf('/')
+  const bareModelId = slash === -1 ? modelId : modelId.slice(slash + 1)
+  return regex.test(modelId) || regex.test(bareModelId)
 }
 
 function orderModelsByEnabled(models: AdvertisedModel[], enabled: string[]): AdvertisedModel[] {

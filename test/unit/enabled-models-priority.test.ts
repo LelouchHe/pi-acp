@@ -170,6 +170,24 @@ test('global enabledModels glob entries prioritize matching models without filte
   })
 })
 
+test('global enabledModels glob entries follow pi patterns on full and bare model IDs', async () => {
+  await withSettings({ enabledModels: ['*DELTA*', 'test/b?ta', 'other/[de]elta'] }, null, async cwd => {
+    const conn = new FakeAgentSideConnection()
+    const session = makeSession(cwd)
+    const agent = new PiAcpAgent(asAgentConn(conn), {} as any)
+    ;(agent as any).sessions = new FakeSessions(session) as any
+
+    const result = await agent.newSession({ cwd, mcpServers: [] } as any)
+    assert.deepEqual(advertisedModelIds(result), [
+      'other/delta',
+      'test/beta',
+      'test/alpha',
+      'test/gamma',
+      'other/epsilon'
+    ])
+  })
+})
+
 test('global enabledModels thinking suffix matches the underlying model ID', async () => {
   await withSettings({ enabledModels: ['other/delta:high'] }, { enabledModels: ['test/*'] }, async cwd => {
     const conn = new FakeAgentSideConnection()

@@ -280,22 +280,28 @@ test('manual compaction emits no event messages while idle', async () => {
   assert.deepEqual(texts(conn), [])
 })
 
-test('final failure rejects the queue and a later explicit prompt can succeed', async () => {
-  const { session, proc, conn } = setup()
+test('final failure rejects only its turn and the queued prompt still runs', async () => {
+  const { session, proc } = setup()
   const first = assert.rejects(session.prompt('one'), /Quota reached/)
-  const second = assert.rejects(session.prompt('two'), /Quota reached/)
+  const second = session.prompt('two')
   assistant(proc, 'error', 'Quota reached')
   proc.emit({ type: 'agent_settled' })
-  await Promise.all([first, second])
-  assert.equal(proc.prompts.length, 1)
-  assert.deepEqual(conn.updates.at(-1)?.update._meta, { piAcp: { queueDepth: 0, running: false } })
+  await first
+  await tick()
+  assert.deepEqual(
+    proc.prompts.map(p => p.message),
+    ['one', 'two']
+  )
+  assistant(proc, 'stop')
+  proc.emit({ type: 'agent_settled' })
+  assert.equal((await second).stopReason, 'end_turn')
   const next = session.prompt('three')
   assistant(proc, 'stop')
   proc.emit({ type: 'agent_settled' })
   assert.equal((await next).stopReason, 'end_turn')
   assert.deepEqual(
     proc.prompts.map(p => p.message),
-    ['one', 'three']
+    ['one', 'two', 'three']
   )
 })
 

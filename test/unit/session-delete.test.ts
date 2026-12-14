@@ -22,10 +22,12 @@ async function waitForFile(path: string, timeoutMs = 2_000): Promise<string> {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     try {
-      return readFileSync(path, 'utf-8').trim()
+      const text = readFileSync(path, 'utf-8').trim()
+      if (text) return text
     } catch {
-      await new Promise(resolve => setTimeout(resolve, 10))
+      // retry until the child writes the file
     }
+    await new Promise(resolve => setTimeout(resolve, 10))
   }
   throw new Error(`Timed out waiting for file: ${path}`)
 }
@@ -297,7 +299,7 @@ test('PiAcpAgent: deleteSession warns but succeeds if runtime process cannot be 
     assert.deepEqual(response, {})
     assert.equal(warnings.length, 1)
     assert.match(String(warnings[0]?.[0]), /stop.*pi.*process|pi.*process.*stop/i)
-    assert.equal(existsSync(sessionFile), false)
+    assert.equal(existsSync(sessionFile), true)
   } finally {
     console.warn = originalWarn
     if (oldEnv === undefined) delete process.env.PI_CODING_AGENT_DIR
@@ -1023,7 +1025,7 @@ test('PiAcpAgent: late restore unlink failure retains its path for a later delet
   const realUnlink = (agent as any).unlinkSessionFile.bind(agent)
   ;(agent as any).unlinkSessionFile = (path: string) => {
     unlinkAttempts += 1
-    if (unlinkAttempts === 2) {
+    if (unlinkAttempts === 1) {
       console.warn(`Failed to unlink pi session file ${path}`, new Error('late unlink failure'))
       return new Error('late unlink failure')
     }
@@ -1041,18 +1043,20 @@ test('PiAcpAgent: late restore unlink failure retains its path for a later delet
     deletion = agent.deleteSession({ sessionId } as any)
     assert.deepEqual(await deletion, {})
     assert.equal((agent as any).deletedSessionIds.get(sessionId), 'pending')
-    assert.equal(existsSync(sessionFile), false)
+    // The restore has not drained, so delete retains the file for a later attempt.
+    assert.equal(existsSync(sessionFile), true)
+    assert.equal(unlinkAttempts, 0)
 
     spawnResult.resolve(spawnedProc as unknown as PiRpcProcess)
     assert.equal(await restore, 'rejected')
-    assert.equal(unlinkAttempts, 2)
+    assert.equal(unlinkAttempts, 1)
     assert.equal((agent as any).deletedSessionIds.get(sessionId), 'pending')
     assert.equal(existsSync(sessionFile), true)
     assert.ok(warnings.some(args => args.some(arg => String(arg).includes('late unlink failure'))))
 
     assert.deepEqual(await agent.deleteSession({ sessionId } as any), {})
     assert.equal(existsSync(sessionFile), false)
-    assert.equal(unlinkAttempts, 3)
+    assert.equal(unlinkAttempts, 2)
     assert.equal((agent as any).deletedSessionIds.get(sessionId), 'complete')
   } finally {
     spawnResult.resolve(spawnedProc as unknown as PiRpcProcess)

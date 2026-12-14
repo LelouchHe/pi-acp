@@ -412,6 +412,7 @@ test('PiAcpSession: emits tool_call + tool_call_update + completes', async () =>
   assert.equal((conn.updates[1]!.update as any).toolCallId, 't1')
   assert.equal((conn.updates[1]!.update as any).status, 'in_progress')
   assert.deepEqual((conn.updates[1]!.update as any).content, [
+    { type: 'terminal', terminalId: 't1' },
     { type: 'content', content: { type: 'text', text: 'running' } }
   ])
   assert.deepEqual((conn.updates[1]!.update as any)._meta, {
@@ -423,6 +424,7 @@ test('PiAcpSession: emits tool_call + tool_call_update + completes', async () =>
   assert.equal((conn.updates[2]!.update as any).toolCallId, 't1')
   assert.equal((conn.updates[2]!.update as any).status, 'completed')
   assert.deepEqual((conn.updates[2]!.update as any).content, [
+    { type: 'terminal', terminalId: 't1' },
     { type: 'content', content: { type: 'text', text: 'runningdone' } }
   ])
   assert.deepEqual((conn.updates[2]!.update as any)._meta, {

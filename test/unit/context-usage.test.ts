@@ -448,6 +448,37 @@ test('PiAcpSession: settling shares the request in flight when nothing changed s
   assert.deepEqual(usageUpdates(conn), [100])
 })
 
+test('PiAcpSession: settling omits prompt usage when only a stale stats snapshot is ready', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const conn = new FakeAgentSideConnection()
+  const proc = new SlowStatsProcess()
+  const session = makeSession(proc, conn)
+  const prompt = session.prompt('hi')
+
+  proc.sessionStats = {
+    tokens: { total: 4, input: 1, output: 3 },
+    contextUsage: { tokens: 100, contextWindow: 100_000 }
+  }
+  proc.emit({ type: 'message_end', message: { role: 'toolResult', content: [] } })
+  proc.sessionStats = {
+    tokens: { total: 6, input: 2, output: 4 },
+    contextUsage: { tokens: 200, contextWindow: 100_000 }
+  }
+  proc.emit({
+    type: 'message_end',
+    message: { role: 'assistant', content: [], stopReason: 'stop' }
+  })
+  proc.emit({ type: 'agent_settled' })
+  await tick()
+  proc.requests.shift()!()
+  await until(() => proc.requests.length === 1)
+
+  t.mock.timers.tick(SESSION_STATS_TIMEOUT_MS)
+  const result = await prompt
+  assert.equal(result.stopReason, 'end_turn')
+  assert.equal(result.usage, undefined)
+})
+
 test('PiAcpSession: settling waits at most one stats timeout for context usage', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const conn = new FakeAgentSideConnection()

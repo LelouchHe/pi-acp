@@ -35,11 +35,13 @@ export function promptToPiMessage(blocks: ContentBlock[]): {
         // still concatenate verbatim.
         if (!previousAppendedText && message.length > 0 && !message.endsWith('\n')) message += '\n'
         message += b.text
+        if (b.text.length > 0) previousAppendedText = true
         break
 
       case 'resource_link':
         // A lightweight, human-readable hint for the LLM.
         message += `\n[Context] ${b.uri}`
+        previousAppendedText = false
         break
 
       case 'image': {
@@ -69,6 +71,7 @@ export function promptToPiMessage(blocks: ContentBlock[]): {
         } else {
           message += `\n[Embedded Context] ${uri}`
         }
+        previousAppendedText = false
         break
       }
 
@@ -76,6 +79,7 @@ export function promptToPiMessage(blocks: ContentBlock[]): {
         // Not supported by pi. Provide a marker so we don't silently drop context.
         const bytes = Buffer.byteLength(b.data, 'base64')
         message += `\n[Audio] (${b.mimeType}, ${bytes} bytes) not supported by pi-acp`
+        previousAppendedText = false
         break
       }
 
@@ -83,8 +87,6 @@ export function promptToPiMessage(blocks: ContentBlock[]): {
         // Ignore unknown block types for now.
         break
     }
-
-    previousAppendedText = b.type === 'text' && b.text.length > 0
   }
 
   return { message, images }

@@ -452,6 +452,7 @@ export class PiAcpSession {
 
   private lastUsageUpdate: string | null = null
   private lastStats: PiSessionStats | null = null
+  private lastStatsVersion = -1
   private usageRequestsRunning = false
   private usageWaiters: Array<() => void> = []
   // Bumped when the context changes; a stats request started at the current version is current.
@@ -821,6 +822,7 @@ export class PiAcpSession {
       // Callers that already read stats for their own output can reuse them
       // instead of scanning the session history a second time.
       this.lastStats = stats ?? null
+      this.lastStatsVersion = this.usageVersion
       const update = toAcpUsageUpdate(stats)
       const key = update && JSON.stringify(update)
       if (update && key !== this.lastUsageUpdate) {
@@ -859,8 +861,9 @@ export class PiAcpSession {
       while (this.usageWaiters.length) {
         const waiters = this.usageWaiters.splice(0)
         if (!this.disposed && !this.terminalError) {
-          const done = this.publishUsageIfChanged()
-          this.currentUsageRequest = { version: this.usageVersion, done }
+          const version = this.usageVersion
+          const done = this.publishUsageIfChanged(version)
+          this.currentUsageRequest = { version, done }
           await done
           this.currentUsageRequest = null
         }
@@ -871,15 +874,21 @@ export class PiAcpSession {
     }
   }
 
-  private async publishUsageIfChanged(): Promise<void> {
+  private async publishUsageIfChanged(version: number): Promise<void> {
     try {
       // Older/stubbed pi processes may not expose the stats RPC at all.
       if (typeof this.proc.getSessionStats !== 'function') {
-        this.lastStats = null
+        if (version >= this.lastStatsVersion) {
+          this.lastStats = null
+          this.lastStatsVersion = version
+        }
         return
       }
       const stats = await this.proc.getSessionStats(SESSION_STATS_TIMEOUT_MS)
-      this.lastStats = stats ?? null
+      if (version >= this.lastStatsVersion) {
+        this.lastStats = stats ?? null
+        this.lastStatsVersion = version
+      }
       const update = toUsageUpdate(stats)
       const key = update && JSON.stringify(update)
       if (!update || key === this.lastUsageUpdate) return
@@ -887,7 +896,10 @@ export class PiAcpSession {
       this.emit(update)
     } catch {
       // Context usage is auxiliary; never fail or delay the turn because of it.
-      this.lastStats = null
+      if (version >= this.lastStatsVersion) {
+        this.lastStats = null
+        this.lastStatsVersion = version
+      }
     }
   }
 
@@ -908,12 +920,15 @@ export class PiAcpSession {
     if (this.disposed || this.terminalError || this.pendingTurn !== turn) return
     if (handled && turn.modelStarted) return
     if (!this.cancelRequested && turn.error) {
-      this.settleTurns(turn.error)
+      turn.reject(turn.error)
+      this.pendingTurn = null
+      if (!this.untrackedRun) this.startNextQueuedTurn()
       return
     }
 
     const reason: StopReason = this.cancelRequested ? 'cancelled' : turn.completionReason
-    const usage = toAcpPromptUsage(this.lastStats)
+    const freshStats = this.lastStatsVersion === this.usageVersion ? this.lastStats : null
+    const usage = toAcpPromptUsage(freshStats)
     turn.resolve(usage ? { stopReason: reason, usage } : { stopReason: reason })
     this.pendingTurn = null
     // A run pi started while this turn settled (e.g. from an agent_settled hook) goes first.
@@ -976,6 +991,7 @@ export class PiAcpSession {
       status: params.status,
       content: text
         ? ([
+            ...bashTerminalContent(params.toolCallId),
             {
               type: 'content',
               content: { type: 'text', text }

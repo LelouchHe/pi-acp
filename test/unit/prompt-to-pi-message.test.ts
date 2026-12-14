@@ -39,6 +39,18 @@ test('promptToPiMessage: concatenates consecutive text blocks verbatim', () => {
   assert.deepEqual(images, [])
 })
 
+test('promptToPiMessage: empty text blocks and images do not insert newlines between text blocks', () => {
+  const { message, images } = promptToPiMessage([
+    { type: 'text', text: 'hel' },
+    { type: 'text', text: '' },
+    { type: 'image', mimeType: 'image/png', data: 'AA==' },
+    { type: 'text', text: 'lo' }
+  ])
+
+  assert.equal(message, 'hello')
+  assert.deepEqual(images, [{ type: 'image', mimeType: 'image/png', data: 'AA==' }])
+})
+
 test('promptToSessionTitle: normalizes text blocks and ignores non-text context', () => {
   const title = promptToSessionTitle([
     { type: 'text', text: '  Fix\n\tthe ' },

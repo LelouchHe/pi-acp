@@ -292,57 +292,78 @@ export class PiRpcProcess {
     // Keep extensions + prompt templates enabled because ACP users may rely on them
     // (e.g. MCP extensions, prompt templates for workflows).
     const hasMcpServers = Object.keys(params.mcpServers ?? {}).length > 0
-    const mcpBridgePath = hasMcpServers ? acpMcpBridgePath() : undefined
-    const args = buildPiArgs({
-      ...params,
-      ...(mcpBridgePath ? { mcpBridgePath } : {})
-    })
-    const env = hasMcpServers
-      ? { ...process.env, [ACP_MCP_SERVERS_ENV]: Buffer.from(JSON.stringify(params.mcpServers)).toString('base64url') }
-      : process.env
+    const mcpPayload = hasMcpServers ? Buffer.from(JSON.stringify(params.mcpServers)).toString('base64url') : undefined
 
-    // Windows cmd launchers need shell escaping; direct executables use native argv.
-    const start = shouldUseShellForPiCommand(cmd) ? crossSpawn : spawn
-    const child = start(cmd, args, {
-      cwd: params.cwd,
-      stdio: 'pipe',
-      env
-    }) as ChildProcessWithoutNullStreams
-
-    // Ensure spawn failures (e.g. ENOENT when pi isn't installed) are surfaced as a
-    // deterministic error instead of later EPIPE/internal-error noise.
-    try {
-      await new Promise<void>((resolve, reject) => {
-        const onSpawn = () => {
-          cleanup()
-          resolve()
-        }
-        const onError = (err: any) => {
-          cleanup()
-          reject(err)
-        }
-        const cleanup = () => {
-          child.off('spawn', onSpawn)
-          child.off('error', onError)
-        }
-
-        child.once('spawn', onSpawn)
-        child.once('error', onError)
+    const launch = async (useMcpServers: boolean): Promise<ChildProcessWithoutNullStreams> => {
+      const mcpBridgePath = useMcpServers ? acpMcpBridgePath() : undefined
+      const args = buildPiArgs({
+        ...params,
+        ...(mcpBridgePath ? { mcpBridgePath } : {})
       })
+      const env = useMcpServers ? { ...process.env, [ACP_MCP_SERVERS_ENV]: mcpPayload! } : process.env
+
+      // Windows cmd launchers need shell escaping; direct executables use native argv.
+      const start = shouldUseShellForPiCommand(cmd) ? crossSpawn : spawn
+      const child = start(cmd, args, {
+        cwd: params.cwd,
+        stdio: 'pipe',
+        env
+      }) as ChildProcessWithoutNullStreams
+
+      // Ensure spawn failures (e.g. ENOENT when pi isn't installed) are surfaced as a
+      // deterministic error instead of later EPIPE/internal-error noise.
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const onSpawn = () => {
+            cleanup()
+            resolve()
+          }
+          const onError = (err: any) => {
+            cleanup()
+            reject(err)
+          }
+          const cleanup = () => {
+            child.off('spawn', onSpawn)
+            child.off('error', onError)
+          }
+
+          child.once('spawn', onSpawn)
+          child.once('error', onError)
+        })
+      } catch (e: any) {
+        const code = typeof e?.code === 'string' ? e.code : undefined
+        if (code === 'E2BIG') throw e
+        if (code === 'ENOENT') {
+          throw new PiRpcSpawnError(
+            `Could not start pi: executable not found (command: ${cmd}). Pi needs to be installed before it can run in ACP clients. Install it via \`npm install -g @earendil-works/pi-coding-agent\` or ensure \`pi\` is on your PATH. Then try again.`,
+            { code, cause: e }
+          )
+        }
+
+        if (code === 'EACCES') {
+          throw new PiRpcSpawnError(`Could not start pi: permission denied (command: ${cmd}).`, { code, cause: e })
+        }
+
+        throw new PiRpcSpawnError(`Could not start pi (command: ${cmd}).`, { code, cause: e })
+      }
+
+      return child
+    }
+
+    let child: ChildProcessWithoutNullStreams
+    try {
+      child = await launch(hasMcpServers)
     } catch (e: any) {
-      const code = typeof e?.code === 'string' ? e.code : undefined
-      if (code === 'ENOENT') {
-        throw new PiRpcSpawnError(
-          `Could not start pi: executable not found (command: ${cmd}). Pi needs to be installed before it can run in ACP clients. Install it via \`npm install -g @earendil-works/pi-coding-agent\` or ensure \`pi\` is on your PATH. Then try again.`,
-          { code, cause: e }
+      if (hasMcpServers && e?.code === 'E2BIG') {
+        console.error(
+          `pi-acp MCP bridge: session MCP server definitions are too large for the process environment (${String(e?.message ?? e)}). The session continues without them.`
         )
+        child = await launch(false)
+      } else if (e instanceof PiRpcSpawnError) {
+        throw e
+      } else {
+        throw new PiRpcSpawnError(`Could not start pi (command: ${cmd}).`, { code: e?.code, cause: e })
       }
-
-      if (code === 'EACCES') {
-        throw new PiRpcSpawnError(`Could not start pi: permission denied (command: ${cmd}).`, { code, cause: e })
-      }
-
-      throw new PiRpcSpawnError(`Could not start pi (command: ${cmd}).`, { code, cause: e })
     }
 
     const proc = new PiRpcProcess(child)
@@ -415,9 +436,13 @@ export class PiRpcProcess {
     if (this.hasExited()) return true
 
     if (process.platform === 'win32') {
-      this.killTreeOnWindows()
-      if (await this.waitForExit(termTimeoutMs)) return true
-      this.killTreeOnWindows()
+      if (this.killTreeOnWindows(termTimeoutMs)) {
+        if (await this.waitForExit(termTimeoutMs)) return true
+      } else {
+        this.sendSignal('SIGTERM')
+        if (await this.waitForExit(termTimeoutMs)) return true
+      }
+      if (!this.killTreeOnWindows(killTimeoutMs)) this.sendSignal('SIGKILL')
       return this.waitForExit(killTimeoutMs)
     }
 
@@ -429,14 +454,18 @@ export class PiRpcProcess {
   }
 
   /** Windows cmd wrappers (pi.cmd) do not forward child.kill to the node process they launch. */
-  private killTreeOnWindows(): void {
+  private killTreeOnWindows(timeoutMs: number): boolean {
     const pid = this.child.pid
-    if (pid === undefined) return
+    if (pid === undefined) return false
     try {
-      spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true })
+      const result = spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+        timeout: Math.max(1, timeoutMs)
+      })
+      return !result.error && result.status === 0
     } catch {
-      // Fall back to the direct signal if taskkill is unavailable.
-      this.sendSignal('SIGTERM')
+      return false
     }
   }
 

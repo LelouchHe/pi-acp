@@ -45,6 +45,49 @@ process.stdin.on('data', chunk => {
 process.stdin.on('end', () => process.exit(0))
 `
 
+test('PiRpcProcess: MCP definitions that exceed the environment size limit are warned and skipped', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-acp-bridge-large-'))
+  // CommonJS fake pi that answers the startup handshake.
+  const script = writeFakePiCommand(
+    root,
+    `const send = msg => process.stdout.write(JSON.stringify(msg) + '\\n')
+let buffer = ''
+process.stdin.on('data', chunk => {
+  buffer += chunk.toString()
+  let index
+  while ((index = buffer.indexOf('\\n')) >= 0) {
+    const line = buffer.slice(0, index)
+    buffer = buffer.slice(index + 1)
+    if (!line.trim()) continue
+    let msg
+    try { msg = JSON.parse(line) } catch { continue }
+    if (msg.type === 'get_state') send({ type: 'response', id: msg.id, success: true, data: {} })
+  }
+})
+process.stdin.on('end', () => process.exit(0))`
+  )
+  const logged: string[] = []
+  const originalError = console.error
+  console.error = (...args: unknown[]) => {
+    logged.push(args.map(String).join(' '))
+  }
+  try {
+    const proc = await PiRpcProcess.spawn({
+      cwd: process.cwd(),
+      piCommand: script,
+      mcpServers: { remote: { url: `https://example.test/${'x'.repeat(4_000_000)}` } }
+    })
+    try {
+      assert.ok(logged.some(line => line.includes('too large')))
+    } finally {
+      proc.dispose()
+    }
+  } finally {
+    console.error = originalError
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('PiRpcProcess: a bridge warning is logged and never fails the session', async () => {
   const root = mkdtempSync(join(tmpdir(), 'pi-acp-bridge-warning-'))
   const script = writeFakePiCommand(root, FAKE_PI)
