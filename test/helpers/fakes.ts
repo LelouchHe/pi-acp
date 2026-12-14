@@ -6,11 +6,15 @@ type SessionUpdateMsg = Parameters<AgentSideConnection['sessionUpdate']>[0]
 export class FakeAgentSideConnection {
   readonly updates: SessionUpdateMsg[] = []
   readonly permissionRequests: unknown[] = []
+  sessionUpdateDelayMs = 0
   nextPermissionResponse: { outcome: { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' } } = {
     outcome: { outcome: 'selected', optionId: 'allow' }
   }
 
   async sessionUpdate(msg: SessionUpdateMsg): Promise<void> {
+    if (this.sessionUpdateDelayMs > 0) {
+      await new Promise(resolve => setTimeout(resolve, this.sessionUpdateDelayMs))
+    }
     this.updates.push(msg)
   }
 
@@ -28,6 +32,9 @@ export class FakePiRpcProcess {
   // spies
   readonly prompts: Array<{ message: string; attachments: unknown[] }> = []
   readonly extensionUiResponses: unknown[] = []
+  readonly steers: Array<{ message: string; images: unknown[] }> = []
+  /** When set, `steer()` rejects with this error. */
+  steerError: unknown = null
   abortCount = 0
   promptError: unknown = null
   getSessionStatsCount = 0
@@ -50,6 +57,13 @@ export class FakePiRpcProcess {
     this.prompts.push({ message, attachments })
     if (this.promptError) throw this.promptError
   }
+
+  async steer(message: string, images: unknown[] = []): Promise<void> {
+    if (this.steerError) throw this.steerError
+    this.steers.push({ message, images })
+  }
+
+  async clearQueue(): Promise<void> {}
 
   async abort(): Promise<void> {
     this.abortCount += 1

@@ -615,6 +615,7 @@ test('PiAcpAgent: delete resolves the active and queued prompts exactly once', a
     conn: asAgentConn(conn),
     proc
   })
+  session.announce()
 
   const settledCounts = [0, 0]
   const active = agent.prompt({ sessionId, prompt: [{ type: 'text', text: 'active' }] } as any).then(response => {

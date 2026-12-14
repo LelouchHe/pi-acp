@@ -61,6 +61,7 @@ test('PiAcpAgent: initialize advertises session resume capability', async () => 
 
   assert.deepEqual(res.agentCapabilities?.sessionCapabilities, {
     list: {},
+    close: {},
     delete: {},
     resume: {}
   })

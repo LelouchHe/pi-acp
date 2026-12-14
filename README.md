@@ -1,16 +1,17 @@
 # Changes in this fork
 
+Synced with upstream 0.0.36. Features that upstream now provides (multiple live sessions, context usage and cost updates, extension/skill command listing, extension errors and dialogs, session history replay) were dropped from this list.
+
 This fork adds behavior needed by multi-session ACP clients such as WebAgent:
 
-- Keeps multiple ACP sessions live in the same connection instead of closing the previous pi subprocess when another session is created or loaded.
 - Advertises the standard ACP `sessionCapabilities.resume` capability and implements `session/resume`: it reconnects to a stored Pi session and returns the same `configOptions`, `models`, `modes`, and `_meta` as `session/load`, but never replays the stored transcript as synthetic `session/update` messages. `session/load` is unchanged and still replays history. Resuming a session that is already live is idempotent: the existing Pi subprocess is reused and its current configuration is returned instead of being torn down and rebuilt.
-- Publishes Pi's current context-window usage and cumulative cost through the standard ACP `usage_update` session update after session creation/loading, settled turns, compaction, and model changes.
-- Includes current context usage in the built-in `/session` output when Pi reports it.
-- Emits Bash output as standard textual ACP tool content while retaining the existing terminal metadata for clients that support it.
-- Uses Pi's Bash tool name as the ACP title and exposes the full command through `rawInput.command`, allowing clients to render it as collapsible detail instead of an oversized title.
+- Reports Pi's cumulative session token totals (`tokens.input/output/total` plus cache read/write) in the `session/prompt` response's `usage` field. That field is marked **UNSTABLE** by ACP, so it is omitted whenever pi cannot supply every required total.
+- Includes current context usage in the built-in `/session` output when Pi reports it, and reuses the stats it already read for the resulting `usage_update` instead of querying Pi twice.
+- Applies the global pi `enabledModels` order to advertised models and model config options, both on session creation/load and when models or config options are regenerated.
+- Emits Bash output as standard textual ACP tool content while retaining the existing terminal metadata for clients that support it, and uses Pi's Bash tool name as the ACP title while exposing the full command through `rawInput.command`, allowing clients to render it as collapsible detail instead of an oversized title (for live tool calls and replayed history).
 - Supports `pi-acp --approve` to pass Pi's per-process `--approve` project-trust override into every RPC session.
-- Supports opt-in forwarding of Pi extension slash commands with `pi-acp --extension-commands`.
-- Maps Pi turn outcomes to standard ACP semantics without model-specific rules: `stop` and Pi's asynchronous `deferred` completion become `end_turn`, `length` becomes `max_tokens`, an explicit ACP cancellation becomes `cancelled`, and final Pi `error` or non-client `aborted` outcomes reject `session/prompt` with a standard JSON-RPC error. Intermediate `pending` and `toolUse` outcomes do not end the ACP turn.
+- Keeps Pi extension slash commands opt-in with `pi-acp --extension-commands`. Upstream lists every command pi reports; this fork hides extension-source commands unless the flag is set. Execution is delegated to pi, which expands templates and skills and runs extension commands itself.
+- Maps Pi turn outcomes to standard ACP semantics without model-specific rules: `stop` and Pi's asynchronous `deferred` completion become `end_turn`, `length` becomes `max_tokens`, an explicit ACP cancellation becomes `cancelled`, and final Pi `error` or non-client `aborted` outcomes reject `session/prompt` with a standard JSON-RPC error. Error messages go through the upstream provider-error normalization and carry `{ provider, model, stopReason }` in the error data unless it is an authentication failure. Intermediate `pending` and `toolUse` outcomes do not end the ACP turn.
 - Forwards the standard ACP `session/new` and `session/load` MCP server definitions (`stdio` and streamable HTTP) to Pi's built-in MCP support through `pi.registerMcpServer()`, so they connect at session start and appear in `/mcp` as session-scoped servers. This requires Pi 0.99 or later. It does not write MCP configuration files or replace the user's existing Pi MCP configuration. The note further down about MCP servers not being wired through to pi describes upstream only.
 - The agent advertises `mcpCapabilities: { http: true, sse: false }`: Pi's built-in MCP support has no legacy SSE transport, so `sse` definitions are rejected, as are server names Pi cannot use (anything beyond letters, digits, `_`, and `-`). ACP header and environment values are escaped so Pi keeps them literal instead of expanding `$NAME` references or running a leading `!command`.
 - The optional per-server `_meta.directTools` hint maps to Pi's exposure settings: `true` sets `exposure: "direct"`, declaring every tool of the server to the model, and a list of tool names declares only those tools (`toolExposure`) while the rest keep Pi's default exposure. Tools are named `mcp__<server>__<tool>`.
@@ -18,7 +19,7 @@ This fork adds behavior needed by multi-session ACP clients such as WebAgent:
 - `PI_ACP_REAL_PI=$(command -v pi) npm test` additionally runs an integration test against a real Pi with a real stdio and HTTP MCP server, checking the exposure mapping and that escaped values arrive literally.
 - The ACP smoke runner reports JSON-RPC error responses, malformed session responses, startup failures, and premature child exits instead of waiting indefinitely for a successful session/prompt sequence.
 - Renders non-text prompt blocks (resource links, embedded context, audio markers) as their own lines, so text that follows one no longer runs into the marker (e.g. `[Context] file:///…` + the user's prompt); consecutive text blocks still concatenate unchanged.
-- Stops the Pi subprocess when a session is deleted. Upstream `session/delete` removed only the stored session file and mapping, so a long-lived client that opened many sessions left one resident Pi subprocess behind per session until the adapter restarted. `session/delete` now settles the session's local turns, terminates the Pi process (SIGTERM, then SIGKILL after a bounded wait) and only then unlinks the stored session file. A restore that is already in flight is drained within a bound, and any process it spawns afterwards is stopped instead of being registered. A delete whose cleanup does not complete stays retryable — it keeps the captured session file path — instead of being reported as complete.
+- Adds retryable, bounded teardown to `session/delete`: settles the session's local turns, terminates the Pi process (SIGTERM, then SIGKILL after a bounded wait, falling back to `dispose()` for lightweight processes), drains an in-flight restore within a bound, stops any process it spawns afterwards, and only then unlinks the stored session file. Upstream now also closes the live pi process on delete; this fork additionally keeps the captured session file path and leaves a delete retryable when cleanup does not complete, instead of reporting it as complete.
 
 ### Installing this fork
 
@@ -44,7 +45,7 @@ npm pack                          # writes pi-acp-<version>.tgz
 npm i -g ./pi-acp-<version>.tgz   # installs the built dist plus its dependencies
 ```
 
-Do not install the fork straight from git with `npm i -g github:LelouchHe/pi-acp`: there is no `prepare` step to build it, so the package arrives without `dist/` and cannot run. The `Install` section below documents upstream's package.
+Installing straight from git (`npm i -g github:LelouchHe/pi-acp`) runs the package's `prepare` build, which needs its dev dependencies; the prebuilt tarball above avoids that. The `Install` section below documents upstream's package.
 
 ---
 
@@ -68,21 +69,30 @@ Expect some minor breaking changes.
   - Relative file paths from pi are resolved against the session cwd before being emitted as ACP tool locations, which enables follow-along features in clients like Zed
   - For `edit`, `pi-acp` attempts to infer a 1-based line number from a unique `oldText` match in the pre-edit file snapshot and includes it in the emitted tool location when possible
   - For `edit`, `pi-acp` snapshots the file before the tool runs and emits an ACP **structured diff** (`oldText`/`newText`) on completion when possible
+- Concurrent sessions keep independent pi subprocesses alive within one ACP connection
+  - N open sessions keep N pi processes resident until the sessions close or the client disconnects
+  - `session/close` cancels pending turns and frees only that session, preserving its history
+  - Reloading the same session replaces its process and cancels its pending turns; disconnecting frees all active sessions
+  - An unexpected pi process exit rejects pending prompts instead of leaving them waiting
+- Failed prompts use the client's native ACP error presentation, including the provider's error reason
+  - Automatic retries show each attempt's error reason when available. They can recover before the prompt fails; cancellation remains a cancellation.
+  - A final failure clears queued prompts and allows a new prompt in the same session when pi is still running
+  - Zed displays these failures in its styled error callout, separate from assistant output
 - Session persistence
   - pi stores its own sessions in `~/.pi/agent/sessions/...`
   - `pi-acp` stores a small mapping file at `~/.pi/pi-acp/session-map.json` so `session/load` can reattach to a previous pi session file
   - `session/resume` reattaches to the same stored pi session file and returns the session configuration without replaying the conversation history; `session/load` keeps its history replay
 - Slash commands
-  - Loads file-based slash commands compatible with pi’s conventions
+  - Lists pi's prompt templates, skill commands and extension commands, and passes them to pi, which expands or runs them
   - Adds a small set of built-in commands for headless/editor usage
-  - Supports skill commands (if enabled in pi settings, they appear as `/skill:skill-name` in the ACP client)
 - Context window usage
   - Reports pi's real context occupancy (`get_session_stats` → `contextUsage`) to the client as ACP `usage_update` after each turn, on `session/new` and `session/load`, and after a model switch
   - Also reports pi's cumulative session token totals (`tokens.input/output/total` plus cache read/write) in the `session/prompt` response's `usage` field. That field is marked **UNSTABLE** by ACP, so it is omitted whenever pi cannot supply every required total
   - Requires a pi version whose `get_session_stats` response includes `contextUsage`; otherwise no usage is reported
   - Right after compaction pi may not have a trustworthy token count yet, so the client keeps the previous value until the next model response
+  - Includes pi's cumulative session cost (`get_session_stats` → `cost`) as `cost` in USD, the currency pi prices its models in (omitted while it is zero, as in pi's footer)
 - Skills are loaded by pi directly and are available in ACP sessions
-- (Zed) `pi-acp` emits “startup info” block into the session (pi version, context, skills, prompts, extensions - similar to `pi` in the terminal). You can disable it by setting `quietStartup: true` in pi settings (`~/.pi/agent/settings.json` or `<project>/.pi/settings.json`). When `quietStartup` is enabled, `pi-acp` will still emit a 'New version available' message if the installed pi version is outdated.
+- (Zed) `pi-acp` emits “startup info” block into the session (pi version, context, skills, prompts, extensions - similar to `pi` in the terminal). You can disable it by setting `quietStartup: true` in pi settings (`~/.pi/agent/settings.json` or `<project>/.pi/settings.json`). When `quietStartup` is enabled, `pi-acp` will still emit a 'New version available' message if the installed pi version is outdated, unless the update check is disabled (see [Environment variables](#environment-variables)).
 - (Zed) Session history is supported in Zed starting with [`v0.225.0`](https://zed.dev/releases/preview/0.225.0). Session loading / history maps to pi's session files. Sessions can be resumed both in `pi` and in the ACP client, and `pi-acp` advertises `session/resume` for clients that reconnect without replaying history.
 
 ## Prerequisites
@@ -94,7 +104,7 @@ npm install -g @earendil-works/pi-coding-agent
 ```
 
 - Node.js 22+
-- `pi` v0.81.0+ installed and available on your `PATH` (the adapter runs the `pi` executable)
+- `pi` v0.99.0+ installed and available on your `PATH` (the adapter runs the `pi` executable)
 - Configure `pi` separately for your model providers/API keys
 
 ## Install
@@ -188,8 +198,10 @@ Unsupported extension UI methods may still be cancelled by the adapter. This opt
 ### Environment variables
 
 - `PI_ACP_ENABLE_EMBEDDED_CONTEXT=true` advertises ACP `promptCapabilities.embeddedContext` support to the client.
-- Default: unset/any other value means `false`.
-- When disabled, compliant ACP clients should avoid sending embedded `resource` blocks. If they send them anyway, `pi-acp` still degrades gracefully by converting them into plain-text prompt context.
+  - Default: unset/any other value means `false`.
+  - When disabled, compliant ACP clients should avoid sending embedded `resource` blocks. If they send them anyway, `pi-acp` still degrades gracefully by converting them into plain-text prompt context.
+- `PI_ACP_THINK_HOLD_MS` (default `200`): some providers send reasoning after the answer has begun. To keep it in the same thinking block, pi-acp holds the start of the answer until no reasoning has arrived for this many milliseconds (at most 5× this long). `0` turns the hold off.
+- `PI_SKIP_VERSION_CHECK=1` (any value) skips the check for a newer pi on npm that runs on every `session/new` (up to ~1 s). `PI_OFFLINE=1` (`true`/`yes`) skips it too. Both are pi's own variables and are passed on to pi, which treats them the same way.
 
 You can add the environment variable in the Zed settings with:
 
@@ -210,12 +222,15 @@ You can add the environment variable in the Zed settings with:
 
 `pi-acp` supports slash commands:
 
-#### 1) File-based commands (aka prompts)
+#### 1) pi commands
 
-Loaded from:
+`pi-acp` lists the commands pi reports and sends them to pi unchanged; pi expands or runs them exactly as it does in the terminal:
 
-- User commands: `~/.pi/agent/prompts/**/*.md`
-- Project commands: `<cwd>/.pi/prompts/**/*.md`
+- Prompt templates (`~/.pi/agent/prompts`, `<project>/.pi/prompts`, packages)
+- Skill commands as `/skill:skill-name` (hidden from the list when `enableSkillCommands` is `false` in pi settings)
+- Extension commands (see [Extensions](#extensions) for what they can show in the ACP client)
+
+The startup info likewise lists the skills and prompt templates pi actually loaded, so project trust and pi settings apply. `PI_CODING_AGENT_DIR` selects the user extensions listed there.
 
 #### 2) Built-in commands
 
@@ -229,17 +244,35 @@ Loaded from:
 - `/steering` - maps to `pi` Steering Mode, get/set
 - `/follow-up` - pats to `pi` Follow-up Mode, get/set
 
+## Mid-turn steering
+
+pi-acp implements the pre-standard `_session/steering` extension method (see
+[agent-client-protocol#1261](https://github.com/agentclientprotocol/agent-client-protocol/pull/1261))
+and advertises it as `_meta.steering.supported` on `initialize`. While a turn is running, the
+message is forwarded to pi's `steer` RPC command and delivered after the current tool calls finish
+(`outcome: "injected"`). When idle, it starts an ordinary turn (`startedNewTurn`), or returns
+`promptRequired` if the request sets `_meta.steering.idleBehavior: "promptRequired"`.
+
 Other built-in commands:
 
 - `/model` - not implemented (use the model selector UI in Zed)
 - `/thinking` - maps to 'mode' selector in Zed
 - `/clear` - not implemented (use ACP client 'new' command)
 
-#### 3) Skill commands
+### Extensions
 
-- Skill commands can be enabled in pi settings and will appear in the slash command list in ACP client as `/skill:skill-name`.
+`pi-acp` runs pi in RPC mode, so pi loads the same extensions as in the terminal (from pi settings, `.pi/extensions` and packages) and runs their hooks, tools and commands itself. What the ACP client can show is limited to what pi's RPC mode passes on:
 
-**Note**: Slash commands provided by Pi extensions are disabled by default. Start `pi-acp` with `--extension-commands` to expose commands that support headless/RPC execution; TUI-only command interfaces remain unsupported.
+**Note**: This fork keeps extension commands opt-in: they appear in the slash command menu only when `pi-acp` starts with `--extension-commands`. Whatever the client sends is handed to pi, which runs extension commands and expands templates and skills itself.
+
+- **Commands** appear in the slash command menu with an optional arguments field.
+- **Tools** an extension registers show as tool calls, like pi's own tools.
+- **Messages** an extension sends with `display: true` appear in the chat, including ones sent at session start. `ctx.ui.notify` messages and extension errors appear in the chat too.
+- **Dialogs**: `ctx.ui.select` and `ctx.ui.confirm` open a permission-style prompt. `ctx.ui.input` and `ctx.ui.editor` are not supported yet and are cancelled with a message in the chat.
+- **Custom UI** (`ctx.ui.custom`, e.g. an interactive picker) is terminal-only: pi's RPC mode returns nothing, so the extension sees it as cancelled. Pass arguments instead when the command accepts them, e.g. `/review uncommitted` rather than `/review`.
+- **Status line, widgets, header, footer, terminal title and editor text** are ignored.
+- **Runs an extension starts itself** (e.g. `pi.sendUserMessage`) stream into the chat, and prompts you send meanwhile wait for them.
+- **Session switches**: after a command that starts, forks or switches sessions (`ctx.newSession`, `ctx.fork`, `ctx.switchSession`), the open thread keeps talking to the session pi moved to. Reloading the thread shows the original conversation again; the new one appears in the session history. Likewise, after `ctx.navigateTree` (moving to another branch of the conversation), the thread shows everything so far, but a reload shows only the current branch.
 
 ## Authentication (ACP Registry support)
 

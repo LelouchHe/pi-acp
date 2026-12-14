@@ -93,6 +93,7 @@ function makeSession(cwd: string) {
     sessionId: 's1',
     cwd,
     proc,
+    announce() {},
     setStartupInfo() {},
     sendStartupInfoIfPending() {},
     async publishContextUsage() {}

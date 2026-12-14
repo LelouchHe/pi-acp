@@ -53,6 +53,7 @@ class MultiSessionFakeSessions {
       sessionId,
       cwd: params.cwd,
       proc: params.proc,
+      announce() {},
       async publishContextUsage() {}
     }
     this.sessions.set(sessionId, session)
@@ -187,6 +188,7 @@ test('PiAcpAgent: prompt auto-restores a missing session from SessionStore', asy
     sessionId,
     cwd: params.cwd,
     proc: params.proc,
+    announce() {},
     async prompt(message: string, images: unknown[]) {
       promptCalls.push({ message, images })
       return { stopReason: 'end_turn' }
@@ -280,6 +282,7 @@ test('PiAcpAgent: setSessionConfigOption auto-restores via pi session discovery 
     sessionId,
     cwd: params.cwd,
     proc: params.proc,
+    announce() {},
     async publishContextUsage() {
       // Context usage publishing is covered in test/unit/context-usage.test.ts.
     }

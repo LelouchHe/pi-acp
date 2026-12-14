@@ -2,9 +2,13 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { PiAcpSession, toAcpUsageUpdate } from '../../src/acp/session.js'
+import type { PiRpcProcess } from '../../src/pi-rpc/process.js'
 import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from '../helpers/fakes.js'
+
+// Assistant text and reasoning deltas are batched for 100-250 ms before they are sent.
+const afterDeltaWindow = () => new Promise(r => setTimeout(r, 270))
 
 test('toAcpUsageUpdate maps pi context stats to ACP usage_update', () => {
   assert.deepEqual(
@@ -38,8 +42,7 @@ test('PiAcpSession: emits usage_update before an agent turn settles', async () =
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   const prompt = session.prompt('hello')
@@ -70,8 +73,7 @@ test('PiAcpSession: publishes already-read session stats without issuing a secon
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   await session.publishContextUsage(stats)
@@ -100,8 +102,7 @@ test('PiAcpSession: emits agent_message_chunk for text_delta', async () => {
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({
@@ -109,7 +110,7 @@ test('PiAcpSession: emits agent_message_chunk for text_delta', async () => {
     assistantMessageEvent: { type: 'text_delta', delta: 'hi' }
   })
 
-  await new Promise(r => setTimeout(r, 0))
+  await afterDeltaWindow()
 
   assert.equal(conn.updates.length, 1)
   assert.equal(conn.updates[0]!.sessionId, 's1')
@@ -128,8 +129,7 @@ test('PiAcpSession: emits agent_thought_chunk for thinking_delta', async () => {
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({
@@ -137,7 +137,7 @@ test('PiAcpSession: emits agent_thought_chunk for thinking_delta', async () => {
     assistantMessageEvent: { type: 'thinking_delta', delta: 'thinking...' }
   })
 
-  await new Promise(r => setTimeout(r, 0))
+  await afterDeltaWindow()
 
   assert.equal(conn.updates.length, 1)
   assert.equal(conn.updates[0]!.sessionId, 's1')
@@ -145,6 +145,226 @@ test('PiAcpSession: emits agent_thought_chunk for thinking_delta', async () => {
     sessionUpdate: 'agent_thought_chunk',
     content: { type: 'text', text: 'thinking...' }
   })
+})
+
+test('PiAcpSession: sends the first delta at once and coalesces the burst that follows', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
+
+  for (const delta of ['one', ' ', 'two', ' ', 'three']) {
+    proc.emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta } })
+  }
+  await new Promise(r => setTimeout(r, 0))
+  assert.deepEqual(chunkTexts(conn), ['one'])
+
+  await afterDeltaWindow()
+  assert.deepEqual(chunkTexts(conn), ['one', ' two three'])
+})
+
+test('PiAcpSession: batches deltas while slow ACP delivery applies backpressure', async () => {
+  const conn = new FakeAgentSideConnection()
+  conn.sessionUpdateDelayMs = 80
+  const proc = new FakePiRpcProcess()
+  const session = newSession(conn, proc)
+
+  const turn = session.prompt('go')
+  proc.emit({ type: 'agent_start' })
+  for (let i = 0; i < 40; i++) {
+    proc.emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: `${i},` } })
+    await new Promise(r => setTimeout(r, 5))
+  }
+  proc.emit({ type: 'agent_settled' })
+  assert.equal((await turn).stopReason, 'end_turn')
+
+  const chunks = chunkTexts(conn)
+  assert.ok(chunks.length < 10, `expected fewer than 10 coalesced chunks, got ${chunks.length}`)
+  assert.equal(chunks.join(''), Array.from({ length: 40 }, (_, i) => `${i},`).join(''))
+})
+
+test('PiAcpSession: text streamed before an extension dialog reaches the client first', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
+
+  proc.emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'Pick ' } })
+  proc.emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'one:' } })
+  proc.emit({ type: 'extension_ui_request', id: 'ui-1', method: 'select', title: 'Pick', options: ['a', 'b'] })
+  await new Promise(r => setTimeout(r, 0))
+
+  assert.equal(conn.permissionRequests.length, 1)
+  assert.equal(chunkTexts(conn).join(''), 'Pick one:')
+})
+
+function chunkTexts(conn: FakeAgentSideConnection): string[] {
+  return conn.updates.flatMap(({ update }) =>
+    update.sessionUpdate === 'agent_message_chunk' && update.content.type === 'text' ? [update.content.text] : []
+  )
+}
+
+function withThinkHoldMs(t: { after: (fn: () => void) => void }, value: string): void {
+  const prev = process.env.PI_ACP_THINK_HOLD_MS
+  process.env.PI_ACP_THINK_HOLD_MS = value
+  t.after(() => {
+    if (prev === undefined) delete process.env.PI_ACP_THINK_HOLD_MS
+    else process.env.PI_ACP_THINK_HOLD_MS = prev
+  })
+}
+
+function chunkBlocks(conn: FakeAgentSideConnection): string[] {
+  const blocks: string[] = []
+  for (const { update } of conn.updates) {
+    if (update.sessionUpdate !== 'agent_thought_chunk' && update.sessionUpdate !== 'agent_message_chunk') continue
+    const kind = update.sessionUpdate === 'agent_thought_chunk' ? 'thought' : 'text'
+    const text = update.content.type === 'text' ? update.content.text : ''
+    const last = blocks.at(-1)
+    if (last?.startsWith(`${kind}:`)) blocks[blocks.length - 1] = last + text
+    else blocks.push(`${kind}:${text}`)
+  }
+  return blocks
+}
+
+const thinking = (delta: string) => ({
+  type: 'message_update',
+  assistantMessageEvent: { type: 'thinking_delta', delta }
+})
+const text = (delta: string) => ({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta } })
+const assistantStart = { type: 'message_start', message: { role: 'assistant', content: [] } }
+const assistantEnd = { type: 'message_end', message: { role: 'assistant', content: [], stopReason: 'stop' } }
+
+test('PiAcpSession: keeps reasoning that arrives after the answer started in one thought block', async t => {
+  withThinkHoldMs(t, '500')
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
+
+  proc.emit(assistantStart)
+  proc.emit(thinking('think1'))
+  proc.emit(text('There are '))
+  proc.emit(thinking(' reasoning'))
+  await afterDeltaWindow()
+  assert.deepEqual(chunkBlocks(conn), ['thought:think1 reasoning'])
+
+  // Released after the hold; later text streams directly.
+  await new Promise(r => setTimeout(r, 300))
+  proc.emit(text("3 r's"))
+  await afterDeltaWindow()
+  assert.deepEqual(chunkBlocks(conn), ['thought:think1 reasoning', "text:There are 3 r's"])
+})
+
+test('PiAcpSession: releases held answer text at message end and holds again in the next message', async t => {
+  withThinkHoldMs(t, '10000')
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
+
+  proc.emit(assistantStart)
+  proc.emit(thinking('a'))
+  proc.emit(text('first'))
+  proc.emit(assistantEnd)
+  proc.emit(assistantStart)
+  proc.emit(thinking('b'))
+  proc.emit(text('second'))
+  proc.emit(thinking(' late'))
+  proc.emit(assistantEnd)
+  await new Promise(r => setTimeout(r, 0))
+
+  assert.deepEqual(chunkBlocks(conn), ['thought:a', 'text:first', 'thought:b late', 'text:second'])
+})
+
+test('PiAcpSession: a new thinking block after the held answer text releases it first', async t => {
+  withThinkHoldMs(t, '10000')
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
+
+  const delta = (type: string, contentIndex: number, d: string) => ({
+    type: 'message_update',
+    assistantMessageEvent: { type, contentIndex, delta: d }
+  })
+  proc.emit(assistantStart)
+  proc.emit(delta('thinking_delta', 0, 'A'))
+  proc.emit(delta('text_delta', 1, 'B'))
+  proc.emit(delta('thinking_delta', 0, ' late'))
+  proc.emit(delta('thinking_delta', 2, 'C'))
+  proc.emit(delta('text_delta', 3, 'D'))
+  await afterDeltaWindow()
+
+  assert.deepEqual(chunkBlocks(conn), ['thought:A late', 'text:B', 'thought:C', 'text:D'])
+})
+
+test('PiAcpSession: unrelated events and earlier messages do not end the hold for a new message', async t => {
+  withThinkHoldMs(t, '10000')
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
+
+  const delta = (type: string, contentIndex: number, d: string) => ({
+    type: 'message_update',
+    assistantMessageEvent: { type, contentIndex, delta: d }
+  })
+  proc.emit(assistantStart)
+  proc.emit(delta('thinking_delta', 0, 'a'))
+  proc.emit(delta('text_delta', 1, 'one'))
+  proc.emit(assistantEnd)
+  proc.emit(assistantStart)
+  proc.emit({ type: 'session_info_changed', name: 'Title' })
+  proc.emit(delta('thinking_delta', 2, 'b'))
+  proc.emit(delta('text_delta', 3, 'two'))
+  proc.emit(delta('thinking_delta', 2, ' late'))
+  proc.emit(assistantEnd)
+  await new Promise(r => setTimeout(r, 0))
+
+  assert.deepEqual(chunkBlocks(conn), ['thought:a', 'text:one', 'thought:b late', 'text:two'])
+})
+
+test('PiAcpSession: late reasoning cannot hold the answer for more than a few hold periods', async t => {
+  withThinkHoldMs(t, '10')
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
+
+  proc.emit(assistantStart)
+  proc.emit(thinking('a'))
+  proc.emit(text('answer'))
+  for (let i = 0; i < 20; i++) {
+    await new Promise(r => setTimeout(r, 5))
+    proc.emit(thinking('.'))
+  }
+
+  assert.ok(chunkBlocks(conn).some(b => b === 'text:answer'))
+})
+
+test('PiAcpSession: releases held answer text when the turn settles', async t => {
+  withThinkHoldMs(t, '10000')
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  const session = newSession(conn, proc)
+
+  const turn = session.prompt('hello')
+  proc.emit({ type: 'agent_start' })
+  proc.emit(assistantStart)
+  proc.emit(thinking('think'))
+  proc.emit(text('There are '))
+  await afterDeltaWindow()
+  assert.deepEqual(chunkBlocks(conn), ['thought:think'])
+  proc.emit({ type: 'agent_settled' })
+
+  assert.equal((await turn).stopReason, 'end_turn')
+  assert.deepEqual(chunkBlocks(conn), ['thought:think', 'text:There are '])
+})
+
+test('PiAcpSession: PI_ACP_THINK_HOLD_MS=0 streams answer text without holding', async t => {
+  withThinkHoldMs(t, '0')
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
+
+  proc.emit(thinking('think'))
+  proc.emit(text('now'))
+  await afterDeltaWindow()
+
+  assert.deepEqual(chunkBlocks(conn), ['thought:think', 'text:now'])
 })
 
 test('PiAcpSession: emits tool_call + tool_call_update + completes', async () => {
@@ -156,8 +376,7 @@ test('PiAcpSession: emits tool_call + tool_call_update + completes', async () =>
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({ type: 'tool_execution_start', toolCallId: 't1', toolName: 'bash', args: { command: 'ls' } })
@@ -213,6 +432,158 @@ test('PiAcpSession: emits tool_call + tool_call_update + completes', async () =>
   assert.equal((conn.updates[2]!.update as any).rawOutput, undefined)
 })
 
+function newSession(conn: FakeAgentSideConnection, proc: FakePiRpcProcess): PiAcpSession {
+  return new PiAcpSession({
+    sessionId: 's1',
+    cwd: process.cwd(),
+    mcpServers: [],
+    proc: proc as any,
+    conn: asAgentConn(conn)
+  })
+}
+
+const tick = () => new Promise(r => setTimeout(r, 0))
+
+test('PiAcpSession: a tool without partial output is in_progress from start to end', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
+
+  proc.emit({ type: 'tool_execution_start', toolCallId: 't1', toolName: 'write', args: { path: 'a.txt' } })
+  proc.emit({
+    type: 'tool_execution_end',
+    toolCallId: 't1',
+    isError: false,
+    result: { content: [{ type: 'text', text: 'ok' }] }
+  })
+  await tick()
+
+  assert.deepEqual(
+    conn.updates.map(u => (u.update as any).status),
+    ['in_progress', 'completed']
+  )
+})
+
+test('PiAcpSession: a started tool is pending while a gate dialog is open and resumes on approval', async () => {
+  const conn = new FakeAgentSideConnection()
+  conn.nextPermissionResponse = { outcome: { outcome: 'selected', optionId: 'choice-0' } }
+  const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
+
+  proc.emit({ type: 'tool_execution_start', toolCallId: 't1', toolName: 'bash', args: { command: 'sleep 60' } })
+  proc.emit({
+    type: 'extension_ui_request',
+    id: 'ui-1',
+    method: 'select',
+    title: 'Allow bash?',
+    options: ['Allow', 'Deny']
+  })
+  await tick()
+
+  const t1 = conn.updates.filter(u => (u.update as any).toolCallId === 't1').map(u => (u.update as any).status)
+  assert.deepEqual(t1, ['in_progress', 'pending', 'in_progress'])
+  assert.deepEqual(proc.extensionUiResponses, [{ id: 'ui-1', value: 'Allow' }])
+})
+
+test('PiAcpSession: a tool declined at a gate dialog never returns to in_progress', async () => {
+  const conn = new FakeAgentSideConnection()
+  conn.nextPermissionResponse = { outcome: { outcome: 'selected', optionId: 'no' } }
+  const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
+
+  proc.emit({ type: 'tool_execution_start', toolCallId: 't1', toolName: 'write', args: { path: 'a.txt' } })
+  proc.emit({ type: 'extension_ui_request', id: 'ui-1', method: 'confirm', title: 'Allow write?', message: 'a.txt' })
+  await tick()
+  proc.emit({
+    type: 'tool_execution_end',
+    toolCallId: 't1',
+    isError: true,
+    result: { content: [{ type: 'text', text: 'denied by host' }] }
+  })
+  await tick()
+
+  const t1 = conn.updates.filter(u => (u.update as any).toolCallId === 't1').map(u => (u.update as any).status)
+  assert.deepEqual(t1, ['in_progress', 'pending', 'failed'])
+})
+
+test('PiAcpSession: a tool already producing output is not held by a dialog', async () => {
+  const conn = new FakeAgentSideConnection()
+  conn.nextPermissionResponse = { outcome: { outcome: 'selected', optionId: 'yes' } }
+  const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
+
+  proc.emit({ type: 'tool_execution_start', toolCallId: 't1', toolName: 'read', args: { path: 'a.txt' } })
+  proc.emit({
+    type: 'tool_execution_update',
+    toolCallId: 't1',
+    partialResult: { content: [{ type: 'text', text: 'reading' }] }
+  })
+  proc.emit({ type: 'extension_ui_request', id: 'ui-1', method: 'confirm', title: 'Continue?', message: '' })
+  await tick()
+
+  const t1 = conn.updates.filter(u => (u.update as any).toolCallId === 't1').map(u => (u.update as any).status)
+  assert.deepEqual(t1, ['in_progress', 'in_progress'])
+})
+
+for (const [label, kind] of [
+  ['No', 'reject_once'],
+  ['Deny', 'reject_once'],
+  ['Cancel', 'reject_once'],
+  ['Not now', 'reject_once'],
+  ["Don't allow", 'reject_once'],
+  ['Don\u2019t allow', 'reject_once'],
+  ['Never allow', 'reject_once'],
+  ['Yes', 'allow_once'],
+  ["Don't ask again", 'allow_once'],
+  ['Never ask again', 'allow_once'],
+  ['Skip tests and deploy', 'allow_once'],
+  ['Stop asking, allow all', 'allow_once'],
+  ['None of these, use defaults', 'allow_once']
+] as const) {
+  test(`PiAcpSession: select option ${JSON.stringify(label)} is typed ${kind}`, async () => {
+    const conn = new FakeAgentSideConnection()
+    conn.nextPermissionResponse = { outcome: { outcome: 'cancelled' } }
+    const proc = new FakePiRpcProcess()
+    newSession(conn, proc)
+
+    proc.emit({ type: 'extension_ui_request', id: 'ui-1', method: 'select', title: 'Pick', options: [label] })
+    await tick()
+
+    assert.equal((conn.permissionRequests[0] as any).options[0].kind, kind)
+  })
+}
+
+test('PiAcpSession: a declining select option is typed reject_once', async () => {
+  const conn = new FakeAgentSideConnection()
+  conn.nextPermissionResponse = { outcome: { outcome: 'selected', optionId: 'choice-1' } }
+  const proc = new FakePiRpcProcess()
+
+  new PiAcpSession({
+    sessionId: 's1',
+    cwd: process.cwd(),
+    mcpServers: [],
+    proc: proc as any,
+    conn: asAgentConn(conn)
+  })
+
+  proc.emit({
+    type: 'extension_ui_request',
+    id: 'ui-1',
+    method: 'select',
+    title: 'Allow write?',
+    options: ['Allow once', 'Reject once']
+  })
+
+  await new Promise(r => setTimeout(r, 0))
+
+  // A host that routes on the ACP `kind` field must not read this rejection as an approval.
+  assert.deepEqual((conn.permissionRequests[0] as any).options, [
+    { optionId: 'choice-0', name: 'Allow once', kind: 'allow_once' },
+    { optionId: 'choice-1', name: 'Reject once', kind: 'reject_once' }
+  ])
+  assert.deepEqual(proc.extensionUiResponses, [{ id: 'ui-1', value: 'Reject once' }])
+})
+
 test('PiAcpSession: emits tool locations from pi path args', async () => {
   const conn = new FakeAgentSideConnection()
   const proc = new FakePiRpcProcess()
@@ -222,8 +593,7 @@ test('PiAcpSession: emits tool locations from pi path args', async () => {
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({ type: 'tool_execution_start', toolCallId: 't1', toolName: 'read', args: { path: 'src/acp/session.ts' } })
@@ -232,8 +602,60 @@ test('PiAcpSession: emits tool locations from pi path args', async () => {
 
   assert.equal(conn.updates.length, 1)
   assert.equal(conn.updates[0]!.update.sessionUpdate, 'tool_call')
-  assert.deepEqual((conn.updates[0]!.update as any).locations, [{ path: `${process.cwd()}/src/acp/session.ts` }])
+  assert.deepEqual((conn.updates[0]!.update as any).locations, [{ path: resolve(process.cwd(), 'src/acp/session.ts') }])
 })
+
+for (const { name, toolName, offset, line } of [
+  { name: 'read offset 40', toolName: 'read', offset: 40, line: 40 },
+  { name: 'read offset 1', toolName: 'read', offset: 1, line: 1 },
+  { name: 'missing read offset', toolName: 'read', offset: undefined, line: undefined },
+  { name: 'null read offset', toolName: 'read', offset: null, line: undefined },
+  ...[0, -1, 1.5, '40', NaN, Infinity, Number.MAX_SAFE_INTEGER + 1].map(offset => ({
+    name: `invalid read offset ${offset}`,
+    toolName: 'read',
+    offset,
+    line: undefined
+  })),
+  { name: 'non-read offset', toolName: 'bash', offset: 40, line: undefined }
+]) {
+  test(`PiAcpSession: preserves locations through streaming and execution for ${name}`, async () => {
+    const conn = new FakeAgentSideConnection()
+    const proc = new FakePiRpcProcess()
+    const cwd = process.cwd()
+    const args = { path: 'README.org', limit: 5, offset }
+
+    new PiAcpSession({
+      sessionId: 's1',
+      cwd,
+      mcpServers: [],
+      // SAFETY: The fake implements the process methods exercised by these tool events.
+      proc: proc as any,
+      conn: asAgentConn(conn)
+    })
+
+    for (const type of ['toolcall_start', 'toolcall_delta', 'toolcall_end']) {
+      proc.emit({
+        type: 'message_update',
+        assistantMessageEvent: { type, toolCall: { id: 't1', name: toolName, arguments: args } }
+      })
+    }
+    proc.emit({ type: 'tool_execution_start', toolCallId: 't1', toolName, args })
+
+    await new Promise(r => setTimeout(r, 0))
+
+    assert.equal(conn.updates.length, 4)
+    for (const [index, { update }] of conn.updates.entries()) {
+      assert.equal(update.sessionUpdate, index === 0 ? 'tool_call' : 'tool_call_update')
+      if (update.sessionUpdate !== 'tool_call' && update.sessionUpdate !== 'tool_call_update') {
+        assert.fail('Expected a tool call update')
+      }
+      // Locations are sent once the arguments are complete: from toolcall_end on.
+      const expected =
+        line === undefined ? [{ path: join(cwd, 'README.org') }] : [{ path: join(cwd, 'README.org'), line }]
+      assert.deepEqual(update.locations, index < 2 ? undefined : expected)
+    }
+  })
+}
 
 test('PiAcpSession: handles extension select via ACP permission request', async () => {
   const conn = new FakeAgentSideConnection()
@@ -245,8 +667,7 @@ test('PiAcpSession: handles extension select via ACP permission request', async 
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({
@@ -287,8 +708,7 @@ test('PiAcpSession: handles extension confirm via ACP permission request', async
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({
@@ -319,8 +739,7 @@ test('PiAcpSession: sends cancelled response when ACP confirm is cancelled', asy
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({ type: 'extension_ui_request', id: 'ui-5', method: 'confirm', title: 'Continue?' })
@@ -339,8 +758,7 @@ test('PiAcpSession: cancels unsupported input and editor extension UI requests w
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({ type: 'extension_ui_request', id: 'ui-3', method: 'input', title: 'Enter name' })
@@ -366,8 +784,7 @@ test('PiAcpSession: emits agent_message_chunk for auto_retry_start with attempt/
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({ type: 'auto_retry_start', attempt: 2, maxAttempts: 5, delayMs: 2400 })
@@ -390,8 +807,7 @@ test('PiAcpSession: formats a positive sub-second auto_retry_start delay as wait
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({ type: 'auto_retry_start', attempt: 1, maxAttempts: 3, delayMs: 1 })
@@ -414,8 +830,7 @@ test('PiAcpSession: falls back to a generic retry message when auto_retry_start 
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({ type: 'auto_retry_start', attempt: 'oops', maxAttempts: null, delayMs: 'bad' } as any)
@@ -429,7 +844,7 @@ test('PiAcpSession: falls back to a generic retry message when auto_retry_start 
   })
 })
 
-test('PiAcpSession: omits raw errorMessage content from surfaced auto_retry_start status text', async () => {
+test('PiAcpSession: reports the reason for each retry, including retries with malformed timing', async () => {
   const conn = new FakeAgentSideConnection()
   const proc = new FakePiRpcProcess()
 
@@ -437,9 +852,8 @@ test('PiAcpSession: omits raw errorMessage content from surfaced auto_retry_star
     sessionId: 's1',
     cwd: process.cwd(),
     mcpServers: [],
-    proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    proc: proc as unknown as PiRpcProcess,
+    conn: asAgentConn(conn)
   })
 
   proc.emit({
@@ -447,15 +861,25 @@ test('PiAcpSession: omits raw errorMessage content from surfaced auto_retry_star
     attempt: 1,
     maxAttempts: 4,
     delayMs: 1500,
-    errorMessage: 'provider overloaded: 529'
-  } as any)
+    errorMessage: '  provider overloaded: 529  '
+  })
+  proc.emit({ type: 'auto_retry_start', attempt: 2, maxAttempts: 4, delayMs: 3000, errorMessage: 'Connection reset' })
+  proc.emit({ type: 'auto_retry_start', attempt: 'oops', errorMessage: 'Still unavailable' })
+  for (const errorMessage of [undefined, '', '  ', 123, null]) {
+    proc.emit({ type: 'auto_retry_start', attempt: 3, maxAttempts: 4, delayMs: 1000, errorMessage })
+  }
 
   await new Promise(r => setTimeout(r, 0))
 
-  assert.equal(conn.updates.length, 1)
-  assert.equal(conn.updates[0]!.update.sessionUpdate, 'agent_message_chunk')
-  assert.equal((conn.updates[0]!.update as any).content.text, 'Retrying (attempt 1/4, waiting 2s)...')
-  assert.equal((conn.updates[0]!.update as any).content.text.includes('provider overloaded'), false)
+  assert.deepEqual(
+    conn.updates.map(({ update }) => update),
+    [
+      'Retrying (attempt 1/4, waiting 2s)... provider overloaded: 529',
+      'Retrying (attempt 2/4, waiting 3s)... Connection reset',
+      'Retrying... Still unavailable',
+      ...Array<string>(5).fill('Retrying (attempt 3/4, waiting 1s)...')
+    ].map(text => ({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } }))
+  )
 })
 
 test('PiAcpSession: emits agent_message_chunk for auto_retry_end', async () => {
@@ -467,11 +891,10 @@ test('PiAcpSession: emits agent_message_chunk for auto_retry_end', async () => {
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
-  proc.emit({ type: 'auto_retry_end' } as any)
+  proc.emit({ type: 'auto_retry_end', success: true })
 
   await new Promise(r => setTimeout(r, 0))
 
@@ -491,8 +914,7 @@ test('PiAcpSession: emits agent_message_chunk for auto_compaction_start', async 
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({ type: 'auto_compaction_start' } as any)
@@ -515,11 +937,10 @@ test('PiAcpSession: emits agent_message_chunk for auto_compaction_end', async ()
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
-  proc.emit({ type: 'auto_compaction_end' } as any)
+  proc.emit({ type: 'auto_compaction_end', result: { summary: 'Summarized context' }, aborted: false })
 
   await new Promise(r => setTimeout(r, 0))
 
@@ -542,15 +963,14 @@ test('PiAcpSession: preserves ordering when auto_retry_start is interleaved with
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'before ' } })
   proc.emit({ type: 'auto_retry_start', attempt: 1, maxAttempts: 2, delayMs: 2000 } as any)
   proc.emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'after' } })
 
-  await new Promise(r => setTimeout(r, 0))
+  await afterDeltaWindow()
 
   assert.deepEqual(
     conn.updates.map(u => u.update),
@@ -565,7 +985,7 @@ test('PiAcpSession: preserves ordering when auto_retry_start is interleaved with
   )
 })
 
-test('PiAcpSession: emits streamed tool locations from pi path args', async () => {
+test('PiAcpSession: waits for streamed tool paths to complete before emitting locations', async () => {
   const conn = new FakeAgentSideConnection()
   const proc = new FakePiRpcProcess()
 
@@ -574,14 +994,29 @@ test('PiAcpSession: emits streamed tool locations from pi path args', async () =
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
+  const emitToolCall = (type: 'toolcall_start' | 'toolcall_delta', path: string) => {
+    proc.emit({
+      type: 'message_update',
+      assistantMessageEvent: {
+        type,
+        partial: {
+          content: [{ type: 'toolCall', id: 't1', name: 'write', arguments: { path } }]
+        },
+        contentIndex: 0
+      }
+    })
+  }
+
+  emitToolCall('toolcall_start', '/')
+  emitToolCall('toolcall_delta', '/tmp')
+  emitToolCall('toolcall_delta', '/tmp/test.txt')
   proc.emit({
     type: 'message_update',
     assistantMessageEvent: {
-      type: 'toolcall_start',
+      type: 'toolcall_end',
       toolCall: {
         id: 't1',
         name: 'write',
@@ -592,9 +1027,54 @@ test('PiAcpSession: emits streamed tool locations from pi path args', async () =
 
   await new Promise(r => setTimeout(r, 0))
 
-  assert.equal(conn.updates.length, 1)
+  assert.equal(conn.updates.length, 4)
   assert.equal(conn.updates[0]!.update.sessionUpdate, 'tool_call')
-  assert.deepEqual((conn.updates[0]!.update as any).locations, [{ path: '/tmp/test.txt' }])
+  for (const update of conn.updates.slice(0, -1)) {
+    assert.equal((update.update as any).locations, undefined)
+  }
+  assert.equal(conn.updates[3]!.update.sessionUpdate, 'tool_call_update')
+  assert.deepEqual((conn.updates[3]!.update as any).locations, [{ path: '/tmp/test.txt' }])
+})
+
+test('PiAcpSession: surfaces a streamed tool call from the slim toolcall_start of pi >= 0.84', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+
+  new PiAcpSession({
+    sessionId: 's1',
+    cwd: process.cwd(),
+    mcpServers: [],
+    proc: proc as any,
+    conn: asAgentConn(conn)
+  })
+
+  for (const assistantMessageEvent of [
+    { type: 'toolcall_start', contentIndex: 0, id: 't1', toolName: 'write' },
+    { type: 'toolcall_delta', contentIndex: 0, delta: '{"path":"/tm' },
+    {
+      type: 'toolcall_end',
+      contentIndex: 0,
+      toolCall: { type: 'toolCall', id: 't1', name: 'write', arguments: { path: '/tmp/test.txt', content: 'hi' } }
+    }
+  ]) {
+    proc.emit({ type: 'message_update', assistantMessageEvent })
+  }
+
+  await new Promise(r => setTimeout(r, 0))
+
+  assert.equal(conn.updates.length, 2)
+  assert.deepEqual(conn.updates[0]!.update, {
+    sessionUpdate: 'tool_call',
+    toolCallId: 't1',
+    title: 'write',
+    kind: 'edit',
+    status: 'pending',
+    locations: undefined,
+    rawInput: undefined
+  })
+  assert.equal(conn.updates[1]!.update.sessionUpdate, 'tool_call_update')
+  assert.deepEqual((conn.updates[1]!.update as any).locations, [{ path: '/tmp/test.txt' }])
+  assert.deepEqual((conn.updates[1]!.update as any).rawInput, { path: '/tmp/test.txt', content: 'hi' })
 })
 
 test('PiAcpSession: emits edit tool line when oldText matches uniquely', async () => {
@@ -611,8 +1091,7 @@ test('PiAcpSession: emits edit tool line when oldText matches uniquely', async (
     cwd,
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({
@@ -643,8 +1122,7 @@ test('PiAcpSession: emits edit tool line from edits array when oldText matches u
     cwd,
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({
@@ -675,8 +1153,7 @@ test('PiAcpSession: emits edit tool line from stringified edits array', async ()
     cwd,
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({
@@ -707,8 +1184,7 @@ test('PiAcpSession: omits edit tool line when oldText matches multiple times', a
     cwd,
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({
@@ -734,8 +1210,7 @@ test('PiAcpSession: prompt stays open through retry runs until agent_settled', a
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   let resolved = false
@@ -770,8 +1245,7 @@ test('PiAcpSession: does not re-emit startup info on first prompt after it was a
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   const notice = 'New version available: v0.74.0 (installed v0.73.1).'
@@ -812,13 +1286,12 @@ test('PiAcpSession: rejects an RPC prompt failure instead of returning an error 
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   await assert.rejects(session.prompt('hello'), err => {
     assert.equal((err as any).code, -32603)
-    assert.equal((err as Error).message, 'pi prompt RPC failed')
+    assert.equal((err as Error).message, 'Internal error: pi prompt RPC failed')
     return true
   })
 })
@@ -832,8 +1305,7 @@ test('PiAcpSession: rejects a settled model error without emitting it as assista
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   const prompt = session.prompt('hello')
@@ -852,7 +1324,10 @@ test('PiAcpSession: rejects a settled model error without emitting it as assista
 
   await assert.rejects(prompt, err => {
     assert.equal((err as any).code, -32603)
-    assert.equal((err as Error).message, 'OpenAI API error (403): DataPolicyError: explicit opt in required')
+    assert.equal(
+      (err as Error).message,
+      'Internal error: OpenAI API error (403): DataPolicyError: explicit opt in required'
+    )
     assert.deepEqual((err as any).data, {
       provider: 'opencode-go',
       model: 'muse-spark-1.2-contributor',
@@ -875,8 +1350,7 @@ test('PiAcpSession: clears a transient model error when a retry succeeds', async
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   const prompt = session.prompt('hello')
@@ -911,8 +1385,7 @@ test('PiAcpSession: maps a final length stop to ACP max_tokens', async () => {
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   const prompt = session.prompt('hello')
@@ -933,8 +1406,7 @@ test('PiAcpSession: rejects a final non-client abort', async () => {
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   const prompt = session.prompt('hello')
@@ -953,7 +1425,7 @@ test('PiAcpSession: rejects a final non-client abort', async () => {
 
   await assert.rejects(prompt, err => {
     assert.equal((err as any).code, -32603)
-    assert.equal((err as Error).message, 'Provider aborted the request.')
+    assert.equal((err as Error).message, 'Internal error: Provider aborted the request.')
     assert.deepEqual((err as any).data, {
       provider: 'test-provider',
       model: 'test-model',
@@ -971,8 +1443,7 @@ test('PiAcpSession: maps deferred completion to ACP end_turn', async () => {
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   const prompt = session.prompt('hello')
@@ -993,8 +1464,7 @@ test('PiAcpSession: tolerates a missing final Pi stop reason', async () => {
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   const prompt = session.prompt('hello')
@@ -1016,8 +1486,7 @@ test('PiAcpSession: cancel flips stopReason to cancelled', async () => {
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   const p = session.prompt('hello')
@@ -1041,53 +1510,6 @@ test('PiAcpSession: cancel flips stopReason to cancelled', async () => {
   assert.equal(reason.stopReason, 'cancelled')
 })
 
-test('PiAcpSession: extension command completes on RPC response without agent_settled', async () => {
-  const conn = new FakeAgentSideConnection()
-  const proc = new FakePiRpcProcess()
-
-  const session = new PiAcpSession({
-    sessionId: 's1',
-    cwd: process.cwd(),
-    mcpServers: [],
-    proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
-  })
-
-  await session.runExtensionCommand('/analytics')
-
-  assert.equal(proc.prompts.length, 1)
-  assert.equal(proc.prompts[0]!.message, '/analytics')
-  assert.equal((session as any).pendingTurn, null)
-})
-
-test('PiAcpSession: queues extension command behind an active agent prompt', async () => {
-  const conn = new FakeAgentSideConnection()
-  const proc = new FakePiRpcProcess()
-
-  const session = new PiAcpSession({
-    sessionId: 's1',
-    cwd: process.cwd(),
-    mcpServers: [],
-    proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
-  })
-
-  const agentPrompt = session.prompt('one')
-  const extensionCommand = session.runExtensionCommand('/analytics')
-
-  assert.equal(proc.prompts.length, 1)
-  assert.equal(proc.prompts[0]!.message, 'one')
-
-  proc.emit({ type: 'agent_settled' })
-  assert.equal((await agentPrompt).stopReason, 'end_turn')
-  await extensionCommand
-
-  assert.equal(proc.prompts.length, 2)
-  assert.equal(proc.prompts[1]!.message, '/analytics')
-})
-
 test('PiAcpSession: queues concurrent prompt and starts it after agent_settled', async () => {
   const conn = new FakeAgentSideConnection()
   const proc = new FakePiRpcProcess()
@@ -1097,8 +1519,7 @@ test('PiAcpSession: queues concurrent prompt and starts it after agent_settled',
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   const first = session.prompt('one')
@@ -1136,8 +1557,7 @@ test('PiAcpSession: cancel clears queued prompts', async () => {
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   const first = session.prompt('one')
@@ -1158,39 +1578,6 @@ test('PiAcpSession: cancel clears queued prompts', async () => {
   assert.equal(r2.stopReason, 'cancelled')
 })
 
-test('PiAcpSession: expands /command before sending to pi', async () => {
-  const conn = new FakeAgentSideConnection()
-  const proc = new FakePiRpcProcess()
-
-  const session = new PiAcpSession({
-    sessionId: 's1',
-    cwd: process.cwd(),
-    mcpServers: [],
-    proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: [
-      {
-        name: 'hello',
-        description: 'test',
-        content: 'Say hello to $1',
-        source: '(project)'
-      }
-    ]
-  })
-
-  const p = session.prompt('/hello world')
-  assert.equal(proc.prompts.length, 1)
-  assert.equal(proc.prompts[0]!.message, 'Say hello to world')
-
-  proc.emit({ type: 'agent_start' })
-  proc.emit({ type: 'turn_end' })
-  proc.emit({ type: 'agent_end' })
-  proc.emit({ type: 'agent_settled' })
-
-  const reason = await p
-  assert.equal(reason.stopReason, 'end_turn')
-})
-
 test('PiAcpSession: tags extension notify chunks with severity in _meta', async () => {
   const conn = new FakeAgentSideConnection()
   const proc = new FakePiRpcProcess()
@@ -1200,8 +1587,7 @@ test('PiAcpSession: tags extension notify chunks with severity in _meta', async 
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({
@@ -1232,8 +1618,7 @@ test('PiAcpSession: defaults notify severity to info when notifyType is absent',
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({
@@ -1264,8 +1649,7 @@ test('PiAcpSession: emits usage_update from contextUsage before resolving prompt
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   // Block delivery of usage_update to prove the prompt only resolves once it landed.
@@ -1321,8 +1705,7 @@ test('PiAcpSession: skips usage_update when contextUsage tokens are null', async
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   const p = session.prompt('hello')
@@ -1358,8 +1741,7 @@ test('PiAcpSession: skips usage_update for invalid contextUsage values', async (
       cwd: process.cwd(),
       mcpServers: [],
       proc: proc as any,
-      conn: asAgentConn(conn),
-      fileCommands: []
+      conn: asAgentConn(conn)
     })
 
     const p = session.prompt('hello')
@@ -1384,8 +1766,7 @@ test('PiAcpSession: get_session_stats rejection does not break the prompt', asyn
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   const p = session.prompt('hello')
@@ -1411,8 +1792,7 @@ test('PiAcpSession: get_session_stats timeout does not block the prompt', async 
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   const p = session.prompt('hello')
@@ -1436,8 +1816,7 @@ test('PiAcpSession: cancelled turn still reports cancelled after usage publish',
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   const p = session.prompt('hello')

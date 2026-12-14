@@ -45,6 +45,7 @@ async function advertisedCommandNames(includeExtensionCommands: boolean): Promis
         }
       },
       publishContextUsage() {},
+      announce() {},
       setStartupInfo() {},
       sendStartupInfoIfPending() {}
     }
