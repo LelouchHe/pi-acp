@@ -467,20 +467,11 @@ export class PiRpcProcess {
     if (pid === undefined) return Promise.resolve(false)
     return new Promise(resolve => {
       let settled = false
-      let timer: ReturnType<typeof setTimeout> | undefined
-      const finish = (ok: boolean) => {
-        if (settled) return
-        settled = true
-        if (timer) clearTimeout(timer)
-        resolve(ok)
-      }
       const killer = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], {
         stdio: 'ignore',
         windowsHide: true
       })
-      killer.once('error', () => finish(false))
-      killer.once('exit', code => finish(code === 0))
-      timer = setTimeout(
+      const timer = setTimeout(
         () => {
           try {
             killer.kill()
@@ -491,6 +482,14 @@ export class PiRpcProcess {
         },
         Math.max(1, timeoutMs)
       )
+      const finish = (ok: boolean) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve(ok)
+      }
+      killer.once('error', () => finish(false))
+      killer.once('exit', code => finish(code === 0))
     })
   }
 
