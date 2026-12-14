@@ -1,4 +1,4 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import * as readline from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { StringDecoder } from 'node:string_decoder'
@@ -414,11 +414,30 @@ export class PiRpcProcess {
   async terminateAndWait(termTimeoutMs = 1_000, killTimeoutMs = 1_000): Promise<boolean> {
     if (this.hasExited()) return true
 
+    if (process.platform === 'win32') {
+      this.killTreeOnWindows()
+      if (await this.waitForExit(termTimeoutMs)) return true
+      this.killTreeOnWindows()
+      return this.waitForExit(killTimeoutMs)
+    }
+
     this.sendSignal('SIGTERM')
     if (await this.waitForExit(termTimeoutMs)) return true
 
     this.sendSignal('SIGKILL')
     return this.waitForExit(killTimeoutMs)
+  }
+
+  /** Windows cmd wrappers (pi.cmd) do not forward child.kill to the node process they launch. */
+  private killTreeOnWindows(): void {
+    const pid = this.child.pid
+    if (pid === undefined) return
+    try {
+      spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true })
+    } catch {
+      // Fall back to the direct signal if taskkill is unavailable.
+      this.sendSignal('SIGTERM')
+    }
   }
 
   private hasExited(): boolean {
