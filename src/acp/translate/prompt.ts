@@ -29,13 +29,14 @@ export function promptToPiMessage(blocks: ContentBlock[]): {
   for (const b of blocks) {
     switch (b.type) {
       case 'text':
+        if (b.text.length === 0) break
         // The markers below are line-oriented and prefix their own newline, so
         // text arriving after one would run into it (`[Context] file:///x` +
         // `describe this`). Close that open line first; consecutive text blocks
         // still concatenate verbatim.
         if (!previousAppendedText && message.length > 0 && !message.endsWith('\n')) message += '\n'
         message += b.text
-        if (b.text.length > 0) previousAppendedText = true
+        previousAppendedText = true
         break
 
       case 'resource_link':

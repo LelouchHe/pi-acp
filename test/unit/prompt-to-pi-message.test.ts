@@ -51,6 +51,19 @@ test('promptToPiMessage: empty text blocks and images do not insert newlines bet
   assert.deepEqual(images, [{ type: 'image', mimeType: 'image/png', data: 'AA==' }])
 })
 
+test('promptToPiMessage: an empty text block after a marker adds no trailing newline', () => {
+  const withoutEmpty = promptToPiMessage([
+    { type: 'text', text: 'Hello' },
+    { type: 'resource_link', uri: 'file:///tmp/foo.txt', name: 'foo' }
+  ])
+  const withEmpty = promptToPiMessage([
+    { type: 'text', text: 'Hello' },
+    { type: 'resource_link', uri: 'file:///tmp/foo.txt', name: 'foo' },
+    { type: 'text', text: '' }
+  ])
+  assert.equal(withEmpty.message, withoutEmpty.message)
+})
+
 test('promptToSessionTitle: normalizes text blocks and ignores non-text context', () => {
   const title = promptToSessionTitle([
     { type: 'text', text: '  Fix\n\tthe ' },

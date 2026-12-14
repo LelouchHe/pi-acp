@@ -817,17 +817,26 @@ export class PiAcpSession {
    * is unchanged. Queued updates are flushed even when the stats query fails or times out, so
    * callers can await this before resolving `session/prompt`.
    */
-  async publishContextUsage(stats?: PiSessionStats | null): Promise<void> {
+  /** Version of the latest message whose stats have not necessarily been read yet. */
+  get statsVersion(): number {
+    return this.usageVersion
+  }
+
+  async publishContextUsage(stats?: PiSessionStats | null, statsVersion?: number): Promise<void> {
     if (stats !== undefined) {
       // Callers that already read stats for their own output can reuse them
-      // instead of scanning the session history a second time.
-      this.lastStats = stats ?? null
-      this.lastStatsVersion = this.usageVersion
-      const update = toAcpUsageUpdate(stats)
-      const key = update && JSON.stringify(update)
-      if (update && key !== this.lastUsageUpdate) {
-        this.lastUsageUpdate = key
-        this.emit(update)
+      // instead of scanning the session history a second time. A snapshot read
+      // before a newer message ended must not be stamped as current.
+      const version = statsVersion ?? this.usageVersion
+      if (version === this.usageVersion) {
+        this.lastStats = stats ?? null
+        this.lastStatsVersion = version
+        const update = toAcpUsageUpdate(stats)
+        const key = update && JSON.stringify(update)
+        if (update && key !== this.lastUsageUpdate) {
+          this.lastUsageUpdate = key
+          this.emit(update)
+        }
       }
       await this.flushEmits()
       return

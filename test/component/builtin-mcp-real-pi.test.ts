@@ -41,7 +41,11 @@ test(
   { skip: !realPi },
   async t => {
     const root = mkdtempSync(join(tmpdir(), 'pi-acp-builtin-mcp-'))
-    t.after(() => rmSync(root, { recursive: true, force: true }))
+    let proc: PiRpcProcess | undefined
+    t.after(async () => {
+      if (proc) await proc.terminateAndWait?.(1000, 1000)
+      rmSync(root, { recursive: true, force: true })
+    })
     const agentDir = join(root, 'agent')
     mkdirSync(join(agentDir, 'extensions'), { recursive: true })
     copyFileSync(join(fixtures, 'mcp-probe-extension.mjs'), join(agentDir, 'extensions', 'mcp-probe.js'))
@@ -106,7 +110,6 @@ test(
       PROBE_OUT: probeOut,
       PROBE_EXPECTED_TOOLS: '4'
     })
-    let proc: PiRpcProcess
     try {
       proc = await PiRpcProcess.spawn({ cwd: root, piCommand: realPi, mcpServers })
     } finally {
@@ -120,14 +123,13 @@ test(
         if (previousEnv[key] === undefined) delete process.env[key]
         else process.env[key] = previousEnv[key]
     }
-    t.after(() => proc.dispose())
-
     await proc.prompt('/mcp-probe')
     const probe = await waitFor(
       () => (existsSync(probeOut) ? JSON.parse(readFileSync(probeOut, 'utf8')) : undefined),
       'the probe report'
     )
 
+    assert.ok(proc)
     const exposures = Object.fromEntries(
       (probe.tools as Array<{ name: string; exposure: string }>).map(tool => [tool.name, tool.exposure])
     )

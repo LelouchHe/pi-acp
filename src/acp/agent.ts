@@ -744,6 +744,7 @@ export class PiAcpAgent implements ACPAgent {
       }
 
       if (cmd === 'session') {
+        const statsVersion = session.statsVersion
         const stats = await session.proc.getSessionStats()
 
         const lines: string[] = []
@@ -783,7 +784,7 @@ export class PiAcpAgent implements ACPAgent {
             content: { type: 'text', text }
           }
         })
-        await session.publishContextUsage(stats)
+        await session.publishContextUsage(stats, statsVersion)
 
         return { stopReason: 'end_turn' }
       }
@@ -1304,6 +1305,14 @@ export class PiAcpAgent implements ACPAgent {
           if (isBash) {
             const text = bashResultText(m)
             const command = bashCommand(toolInput) ?? bashCommand(m)
+            let rawInput: unknown = toolInput ?? (m as any)?.args ?? null
+            if (command) {
+              if (rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput)) {
+                if (!('command' in rawInput)) rawInput = { ...rawInput, command }
+              } else if (rawInput == null) {
+                rawInput = { command }
+              }
+            }
             await this.conn.sessionUpdate({
               sessionId: session.sessionId,
               update: {
@@ -1312,7 +1321,7 @@ export class PiAcpAgent implements ACPAgent {
                 title: toolName,
                 kind: 'execute',
                 status: isError ? 'failed' : 'completed',
-                rawInput: toolInput ?? (m as any)?.args ?? (command ? { command } : null),
+                rawInput,
                 content: bashTerminalContent(toolCallId),
                 _meta: bashTerminalInfoMeta(toolCallId, params.cwd)
               }
@@ -1751,17 +1760,20 @@ async function getModelState(
     })())
 
   const models: any[] = Array.isArray(data?.models) ? data.models : []
+  const modelKeys = new Map<string, { provider: string; id: string }>()
   availableModels = models
     .map(m => {
       const provider = String(m?.provider ?? '').trim()
       const id = String(m?.id ?? '').trim()
       if (!provider || !id) return null
-      return advertisedModel(provider, id, m?.name)
+      const model = advertisedModel(provider, id, m?.name)
+      modelKeys.set(model.modelId, { provider, id })
+      return model
     })
     .filter(Boolean) as AdvertisedModel[]
 
   const enabledModels = getEnabledModels()
-  if (enabledModels) availableModels = orderModelsByEnabled(availableModels, enabledModels)
+  if (enabledModels) availableModels = orderModelsByEnabled(availableModels, enabledModels, modelKeys)
 
   // Ask pi what model is currently active.
   let currentModelId: string | null = null
@@ -1816,12 +1828,12 @@ function stripThinkingSuffix(entry: string): string {
   return entry
 }
 
-function globToRegExp(pattern: string): RegExp {
+function globToRegExp(pattern: string): RegExp | null {
   let source = '^'
   for (let i = 0; i < pattern.length; i += 1) {
     const char = pattern[i]!
-    if (char === '*') source += '.*'
-    else if (char === '?') source += '.'
+    if (char === '*') source += '[^/]*'
+    else if (char === '?') source += '[^/]'
     else if (char === '[') {
       const close = pattern.indexOf(']', i + 1)
       if (close === -1) {
@@ -1836,23 +1848,35 @@ function globToRegExp(pattern: string): RegExp {
       source += char.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
     }
   }
-  return new RegExp(`${source}$`, 'i')
+  try {
+    return new RegExp(`${source}$`, 'i')
+  } catch {
+    return null
+  }
 }
 
-function enabledEntryMatches(entry: string, modelId: string): boolean {
+function enabledEntryMatches(entry: string, modelId: string, provider?: string, rawId?: string): boolean {
   const regex = globToRegExp(stripThinkingSuffix(entry))
+  if (!regex) return false
   const slash = modelId.indexOf('/')
-  const bareModelId = slash === -1 ? modelId : modelId.slice(slash + 1)
-  return regex.test(modelId) || regex.test(bareModelId)
+  const bare =
+    rawId ??
+    (provider !== undefined ? modelId.slice(provider.length + 1) : slash === -1 ? modelId : modelId.slice(slash + 1))
+  return regex.test(modelId) || regex.test(bare)
 }
 
-function orderModelsByEnabled(models: AdvertisedModel[], enabled: string[]): AdvertisedModel[] {
+function orderModelsByEnabled(
+  models: AdvertisedModel[],
+  enabled: string[],
+  keys?: Map<string, { provider: string; id: string }>
+): AdvertisedModel[] {
   const ordered: AdvertisedModel[] = []
   const seen = new Set<string>()
 
   for (const entry of enabled) {
     for (const model of models) {
-      if (seen.has(model.modelId) || !enabledEntryMatches(entry, model.modelId)) continue
+      const key = keys?.get(model.modelId)
+      if (seen.has(model.modelId) || !enabledEntryMatches(entry, model.modelId, key?.provider, key?.id)) continue
       ordered.push(model)
       seen.add(model.modelId)
     }

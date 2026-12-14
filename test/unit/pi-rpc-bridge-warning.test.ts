@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PiRpcProcess } from '../../src/pi-rpc/process.js'
@@ -47,10 +47,12 @@ process.stdin.on('end', () => process.exit(0))
 
 test('PiRpcProcess: MCP definitions that exceed the environment size limit are warned and skipped', async () => {
   const root = mkdtempSync(join(tmpdir(), 'pi-acp-bridge-large-'))
-  // CommonJS fake pi that answers the startup handshake.
+  const seen = join(root, 'seen.json')
+  // CommonJS fake pi that records whether it received the session MCP payload and answers the handshake.
   const script = writeFakePiCommand(
     root,
-    `const send = msg => process.stdout.write(JSON.stringify(msg) + '\\n')
+    `require('node:fs').writeFileSync(${JSON.stringify(seen)}, JSON.stringify({ hasMcp: 'PI_ACP_MCP_SERVERS' in process.env }))
+const send = msg => process.stdout.write(JSON.stringify(msg) + '\\n')
 let buffer = ''
 process.stdin.on('data', chunk => {
   buffer += chunk.toString()
@@ -79,6 +81,9 @@ process.stdin.on('end', () => process.exit(0))`
     })
     try {
       assert.ok(logged.some(line => line.includes('too large')))
+      const deadline = Date.now() + 1_000
+      while (!existsSync(seen) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10))
+      assert.deepEqual(JSON.parse(readFileSync(seen, 'utf8')), { hasMcp: false })
     } finally {
       proc.dispose()
     }

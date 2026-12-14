@@ -1,4 +1,4 @@
-import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import * as readline from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { StringDecoder } from 'node:string_decoder'
@@ -300,7 +300,9 @@ export class PiRpcProcess {
         ...params,
         ...(mcpBridgePath ? { mcpBridgePath } : {})
       })
-      const env = useMcpServers ? { ...process.env, [ACP_MCP_SERVERS_ENV]: mcpPayload! } : process.env
+      const env = { ...process.env }
+      if (useMcpServers) env[ACP_MCP_SERVERS_ENV] = mcpPayload!
+      else delete env[ACP_MCP_SERVERS_ENV]
 
       // Windows cmd launchers need shell escaping; direct executables use native argv.
       const start = shouldUseShellForPiCommand(cmd) ? crossSpawn : spawn
@@ -350,10 +352,9 @@ export class PiRpcProcess {
       return child
     }
 
-    // Windows environment blocks and POSIX single-string limits vary; skip oversized payloads up front
-    // instead of letting spawn fail with E2BIG and take the session down with it.
-    const maxPayloadChars = process.platform === 'win32' ? 30_000 : 128_000
-    const payloadTooLarge = mcpPayload !== undefined && mcpPayload.length > maxPayloadChars
+    // cmd.exe drops inherited variables longer than 8,191 characters without failing the spawn,
+    // so skip oversized payloads on Windows up front. POSIX spawn fails with E2BIG instead.
+    const payloadTooLarge = process.platform === 'win32' && mcpPayload !== undefined && mcpPayload.length > 8_000
     if (payloadTooLarge) {
       console.error(
         'pi-acp MCP bridge: session MCP server definitions are too large for the process environment. The session continues without them.'
@@ -446,14 +447,11 @@ export class PiRpcProcess {
     if (this.hasExited()) return true
 
     if (process.platform === 'win32') {
-      if (this.killTreeOnWindows(termTimeoutMs)) {
-        if (await this.waitForExit(termTimeoutMs)) return true
-      } else {
-        this.sendSignal('SIGTERM')
-        if (await this.waitForExit(termTimeoutMs)) return true
-      }
-      if (!this.killTreeOnWindows(killTimeoutMs)) this.sendSignal('SIGKILL')
-      return this.waitForExit(killTimeoutMs)
+      if ((await this.killTreeOnWindows(termTimeoutMs)) && (await this.waitForExit(termTimeoutMs))) return true
+      if ((await this.killTreeOnWindows(killTimeoutMs)) && (await this.waitForExit(killTimeoutMs))) return true
+      // A wrapper-only kill can exit while the Pi descendant survives; report failure so callers keep session data.
+      this.sendSignal('SIGKILL')
+      return false
     }
 
     this.sendSignal('SIGTERM')
@@ -464,19 +462,36 @@ export class PiRpcProcess {
   }
 
   /** Windows cmd wrappers (pi.cmd) do not forward child.kill to the node process they launch. */
-  private killTreeOnWindows(timeoutMs: number): boolean {
+  private killTreeOnWindows(timeoutMs: number): Promise<boolean> {
     const pid = this.child.pid
-    if (pid === undefined) return false
-    try {
-      const result = spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], {
+    if (pid === undefined) return Promise.resolve(false)
+    return new Promise(resolve => {
+      let settled = false
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const finish = (ok: boolean) => {
+        if (settled) return
+        settled = true
+        if (timer) clearTimeout(timer)
+        resolve(ok)
+      }
+      const killer = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], {
         stdio: 'ignore',
-        windowsHide: true,
-        timeout: Math.max(1, timeoutMs)
+        windowsHide: true
       })
-      return !result.error && result.status === 0
-    } catch {
-      return false
-    }
+      killer.once('error', () => finish(false))
+      killer.once('exit', code => finish(code === 0))
+      timer = setTimeout(
+        () => {
+          try {
+            killer.kill()
+          } catch {
+            // ignore
+          }
+          finish(false)
+        },
+        Math.max(1, timeoutMs)
+      )
+    })
   }
 
   private hasExited(): boolean {

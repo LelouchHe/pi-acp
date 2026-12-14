@@ -171,7 +171,7 @@ test('global enabledModels glob entries prioritize matching models without filte
 })
 
 test('global enabledModels glob entries follow pi patterns on full and bare model IDs', async () => {
-  await withSettings({ enabledModels: ['*DELTA*', 'test/b?ta', 'other/[de]elta'] }, null, async cwd => {
+  await withSettings({ enabledModels: ['*EPSILON*', 'test/b?ta', 'other/[dg]elta'] }, null, async cwd => {
     const conn = new FakeAgentSideConnection()
     const session = makeSession(cwd)
     const agent = new PiAcpAgent(asAgentConn(conn), {} as any)
@@ -179,12 +179,24 @@ test('global enabledModels glob entries follow pi patterns on full and bare mode
 
     const result = await agent.newSession({ cwd, mcpServers: [] } as any)
     assert.deepEqual(advertisedModelIds(result), [
-      'other/delta',
+      'other/epsilon',
       'test/beta',
+      'other/delta',
       'test/alpha',
-      'test/gamma',
-      'other/epsilon'
+      'test/gamma'
     ])
+  })
+})
+
+test('global enabledModels ignores invalid glob patterns instead of failing session startup', async () => {
+  await withSettings({ enabledModels: ['test/[z-a]'] }, null, async cwd => {
+    const conn = new FakeAgentSideConnection()
+    const session = makeSession(cwd)
+    const agent = new PiAcpAgent(asAgentConn(conn), {} as any)
+    ;(agent as any).sessions = new FakeSessions(session) as any
+
+    const result = await agent.newSession({ cwd, mcpServers: [] } as any)
+    assert.deepEqual(advertisedModelIds(result), RPC_ORDER)
   })
 })
 
