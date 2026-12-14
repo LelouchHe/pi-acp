@@ -350,9 +350,19 @@ export class PiRpcProcess {
       return child
     }
 
+    // Windows environment blocks and POSIX single-string limits vary; skip oversized payloads up front
+    // instead of letting spawn fail with E2BIG and take the session down with it.
+    const maxPayloadChars = process.platform === 'win32' ? 30_000 : 128_000
+    const payloadTooLarge = mcpPayload !== undefined && mcpPayload.length > maxPayloadChars
+    if (payloadTooLarge) {
+      console.error(
+        'pi-acp MCP bridge: session MCP server definitions are too large for the process environment. The session continues without them.'
+      )
+    }
+
     let child: ChildProcessWithoutNullStreams
     try {
-      child = await launch(hasMcpServers)
+      child = await launch(hasMcpServers && !payloadTooLarge)
     } catch (e: any) {
       if (hasMcpServers && e?.code === 'E2BIG') {
         console.error(
