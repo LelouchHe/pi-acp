@@ -1,11 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, writeFileSync, mkdirSync, existsSync, readFileSync, chmodSync } from 'node:fs'
+import { mkdtempSync, writeFileSync, mkdirSync, existsSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PiAcpAgent } from '../../src/acp/agent.js'
 import { PiRpcProcess } from '../../src/pi-rpc/process.js'
 import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from '../helpers/fakes.js'
+import { writeFakePiCommand } from '../helpers/fake-pi-command.js'
 
 function deferred<T>() {
   let resolve!: (value: T | PromiseLike<T>) => void
@@ -1069,7 +1070,6 @@ test('PiAcpAgent: delete terminates a real child during a stuck Pi RPC handshake
   mkdirSync(sessionsDir, { recursive: true })
   const sessionId = 'stuck-handshake-session'
   const sessionFile = join(sessionsDir, '0000_stuck_handshake.jsonl')
-  const scriptFile = join(root, 'fake-pi')
   const pidFile = join(root, 'child.pid')
   const signalFile = join(root, 'signals.log')
   writeFileSync(
@@ -1077,17 +1077,14 @@ test('PiAcpAgent: delete terminates a real child during a stuck Pi RPC handshake
     `${JSON.stringify({ type: 'session', version: 3, id: sessionId, timestamp: '2026-06-16T00:00:00.000Z', cwd: root })}\n`,
     'utf-8'
   )
-  writeFileSync(
-    scriptFile,
-    '#!/usr/bin/env node\n' +
-      "const fs = require('node:fs');\n" +
+  const scriptFile = writeFakePiCommand(
+    root,
+    "const fs = require('node:fs');\n" +
       "process.on('SIGTERM', () => fs.appendFileSync(process.env.PI_ACP_TEST_SIGNAL_FILE, 'TERM\\n'));\n" +
       'fs.writeFileSync(process.env.PI_ACP_TEST_PID_FILE, String(process.pid));\n' +
       "setInterval(() => fs.appendFileSync(process.env.PI_ACP_TEST_SESSION_FILE, '\\n'), 20);\n" +
-      'process.stdin.resume();\n',
-    'utf-8'
+      'process.stdin.resume();\n'
   )
-  chmodSync(scriptFile, 0o755)
 
   const oldEnv = {
     agentDir: process.env.PI_CODING_AGENT_DIR,
@@ -1125,8 +1122,10 @@ test('PiAcpAgent: delete terminates a real child during a stuck Pi RPC handshake
     const startedAt = Date.now()
     deletion = agent.deleteSession({ sessionId } as any)
     assert.deepEqual(await deletion, {})
-    assert.equal(existsSync(signalFile), true, 'delete should send SIGTERM to the handshake child')
-    assert.match(readFileSync(signalFile, 'utf-8'), /TERM/)
+    if (process.platform !== 'win32') {
+      assert.equal(existsSync(signalFile), true, 'delete should send SIGTERM to the handshake child')
+      assert.match(readFileSync(signalFile, 'utf-8'), /TERM/)
+    }
     assert.equal(processIsAlive(pid), false)
     assert.ok(
       Date.now() - startedAt < 2_300,

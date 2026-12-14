@@ -1,12 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PiRpcProcess } from '../../src/pi-rpc/process.js'
+import { writeFakePiCommand } from '../helpers/fake-pi-command.js'
 
-const FAKE_PI = `#!/usr/bin/env node
-const send = msg => process.stdout.write(JSON.stringify(msg) + '\\n')
+const FAKE_PI = `const send = msg => process.stdout.write(JSON.stringify(msg) + '\\n')
 send({
   type: 'extension_error',
   extensionPath: '/tmp/acp-mcp-bridge.js',
@@ -47,9 +47,7 @@ process.stdin.on('end', () => process.exit(0))
 
 test('PiRpcProcess: a bridge warning is logged and never fails the session', async () => {
   const root = mkdtempSync(join(tmpdir(), 'pi-acp-bridge-warning-'))
-  const script = join(root, 'pi')
-  writeFileSync(script, FAKE_PI, 'utf-8')
-  chmodSync(script, 0o755)
+  const script = writeFakePiCommand(root, FAKE_PI)
 
   const logged: string[] = []
   const originalError = console.error

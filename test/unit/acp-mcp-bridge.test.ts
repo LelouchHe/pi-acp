@@ -159,7 +159,7 @@ test('ACP MCP bridge reports a same-named project mcp.json entry only for a trus
       loadBridge(() => {}),
       true
     )
-    assert.match(error.message, /webagent: Pi uses the same-named entry in .*\.pi\/mcp\.json instead\)/)
+    assert.match(error.message, /webagent: Pi uses the same-named entry in .*[\\/]\.pi[\\/]mcp\.json instead\)/)
     // Pi ignores the project file of an untrusted project, so nothing is replaced.
     await sessionStart(
       loadBridge(() => {}),
