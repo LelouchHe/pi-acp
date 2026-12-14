@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url'
 import { StringDecoder } from 'node:string_decoder'
 import type { PiMcpServerDefinitions } from '../acp/mcp.js'
 import crossSpawn from 'cross-spawn'
-import { getPiCommand, shouldUseShellForPiCommand } from './command.js'
+import { getPiCommand, piNotFoundMessage, resolvePiCommand, shouldUseShellForPiCommand } from './command.js'
 
 export class PiRpcSpawnError extends Error {
   /** Underlying spawn error code, e.g. ENOENT, EACCES */
@@ -285,7 +285,9 @@ export class PiRpcProcess {
 
   static async spawn(params: SpawnParams, onProcessCreated?: (proc: PiRpcProcess) => void): Promise<PiRpcProcess> {
     // On Windows, npm commonly creates pi.cmd / pi.bat launcher scripts.
-    const cmd = getPiCommand(params.piCommand)
+    const requested = getPiCommand(params.piCommand)
+    const cmd = resolvePiCommand(requested)
+    if (!cmd) throw new PiRpcSpawnError(piNotFoundMessage(requested), { code: 'ENOENT' })
 
     // Speed/robustness for ACP:
     // - themes are irrelevant in rpc mode and can be noisy/slow to load.

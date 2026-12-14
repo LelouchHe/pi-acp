@@ -20,6 +20,7 @@ import {
 } from '../pi-rpc/process.js'
 import type { PiMcpServerDefinitions } from './mcp.js'
 import { toPromptError } from './prompt-error.js'
+import { buildExtensionUiForm, type FormElicitationSupport } from './extension-ui-form.js'
 import { SessionStore } from './session-store.js'
 import {
   bashExitCode,
@@ -40,6 +41,7 @@ type SessionCreateParams = {
   conn: AgentSideConnection
   piCommand?: string
   approveProject?: boolean
+  formElicitation?: FormElicitationSupport
 }
 
 export type StopReason = 'end_turn' | 'max_tokens' | 'cancelled'
@@ -74,6 +76,7 @@ const CONFIRM_PERMISSION_OPTIONS: PermissionOption[] = [
 ]
 const EXTENSION_UI_RAW_INPUT_KEYS = ['title', 'message', 'options', 'placeholder', 'prefill'] as const
 const CHOICE_OPTION_PREFIX = 'choice-'
+const METHOD_NOT_FOUND = -32601
 
 /**
  * Map pi's `stats.contextUsage` to an ACP `usage_update`. Returns null whenever pi
@@ -331,7 +334,8 @@ export class SessionManager {
       proc,
       conn: params.conn,
       autoTitle: true,
-      announced: false
+      announced: false,
+      formElicitation: params.formElicitation
     })
 
     this.sessions.set(sessionId, session)
@@ -362,7 +366,8 @@ export class SessionManager {
       proc: params.proc,
       conn: params.conn,
       autoTitle: false,
-      announced: false
+      announced: false,
+      formElicitation: params.formElicitation
     })
 
     this.sessions.set(sessionId, session)
@@ -393,6 +398,8 @@ export class PiAcpSession {
 
   readonly proc: PiRpcProcess
   private readonly conn: AgentSideConnection
+
+  private readonly formElicitation: FormElicitationSupport
 
   // Used to map abort semantics to ACP stopReason.
   // Applies to the currently running turn.
@@ -479,6 +486,7 @@ export class PiAcpSession {
     autoTitle?: boolean
     /** False until the client knows the session; see announce(). */
     announced?: boolean
+    formElicitation?: FormElicitationSupport
   }) {
     this.sessionId = opts.sessionId
     this.cwd = opts.cwd
@@ -488,6 +496,7 @@ export class PiAcpSession {
     this.initialTitlePending = opts.autoTitle ?? false
     this.announced = opts.announced ?? true
     if (this.announced) this.announcedSignal.resolve()
+    this.formElicitation = opts.formElicitation ?? { enabled: false }
 
     this.unsubscribeEvents = this.proc.onEvent(ev => this.handlePiEvent(ev))
     this.unsubscribeExit = this.proc.onExit?.(error => this.fail(error)) ?? (() => {})
@@ -1634,32 +1643,33 @@ export class PiAcpSession {
     if (!id) {
       return
     }
+    const isTextDialog = method === 'input' || method === 'editor'
+    // Without forms, text dialogs are cancelled right away, so only they skip the dialog handling.
+    const isDialog = method === 'select' || method === 'confirm' || (isTextDialog && this.formElicitation.enabled)
+
     // A dialog for a session the client doesn't know yet would be rejected. Other requests only emit
     // updates, which are held until then in pi's order.
-    if ((method === 'select' || method === 'confirm') && !this.announced) {
+    if (isDialog && !this.announced) {
       await this.announcedSignal.promise
       if (this.disposed || this.terminalError) return
     }
 
-    if (method === 'select') {
-      await this.withToolCallsHeldForDialog(() => this.handleExtensionSelect(ev, id))
-      return
-    }
-
-    if (method === 'confirm') {
-      await this.withToolCallsHeldForDialog(() => this.handleExtensionConfirm(ev, id))
-      return
-    }
-
-    if (method === 'input' || method === 'editor') {
-      this.emit({
-        sessionUpdate: 'agent_message_chunk',
-        content: {
-          type: 'text',
-          text: `Pi ${method} UI request is not supported in ACP yet; cancelling it.`
-        } satisfies ContentBlock
+    if (isDialog) {
+      await this.withToolCallsHeldForDialog(async () => {
+        if (this.formElicitation.enabled) {
+          const approved = await this.tryExtensionForm(ev, id, method)
+          if (approved !== null) return approved
+        }
+        if (method === 'select') return this.handleExtensionSelect(ev, id)
+        if (method === 'confirm') return this.handleExtensionConfirm(ev, id)
+        await this.cancelTextDialog(id, method)
+        return false
       })
-      await this.proc.sendExtensionUiResponse({ id, cancelled: true })
+      return
+    }
+
+    if (isTextDialog) {
+      await this.cancelTextDialog(id, method)
       return
     }
 
@@ -1674,6 +1684,50 @@ export class PiAcpSession {
     }
 
     await this.proc.sendExtensionUiResponse({ id, cancelled: true })
+  }
+
+  private async cancelTextDialog(id: string, method: string | null): Promise<void> {
+    this.emit({
+      sessionUpdate: 'agent_message_chunk',
+      content: {
+        type: 'text',
+        text: `Pi ${method} UI request is not supported in ACP yet; cancelling it.`
+      } satisfies ContentBlock
+    })
+    await this.proc.sendExtensionUiResponse({ id, cancelled: true })
+  }
+
+  /**
+   * Ask a form-capable client the dialog as a form. Returns null when the caller should
+   * use the permission bridge instead (not expressible as a form, or the client abstained).
+   * Otherwise returns whether the dialog was approved.
+   */
+  private async tryExtensionForm(ev: PiRpcEvent, id: string, method: string | null): Promise<boolean | null> {
+    const form = method ? buildExtensionUiForm(this.sessionId, method, ev) : null
+    if (!form) {
+      return null
+    }
+
+    await this.flushEmits()
+    let res: Awaited<ReturnType<AgentSideConnection['unstable_createElicitation']>>
+    try {
+      res = await this.conn.unstable_createElicitation(form.request)
+    } catch (e) {
+      if (e instanceof RequestError && e.code === METHOD_NOT_FOUND) {
+        // -32601 means this client can't do forms after all; stop asking in every session.
+        this.formElicitation.enabled = false
+        return null
+      }
+      await this.proc.sendExtensionUiResponse({ id, cancelled: true })
+      return false
+    }
+
+    const answer = res.action === 'accept' ? form.answer(res.content) : null
+    await this.proc.sendExtensionUiResponse(answer ? { id, ...answer } : { id, cancelled: true })
+    if (!answer) return false
+    if ('confirmed' in answer) return answer.confirmed
+    // Same rule as the permission bridge: only an allow-like option approves.
+    return method !== 'select' || toPermissionOptionKind(answer.value) === 'allow_once'
   }
 
   private async handleExtensionSelect(ev: PiRpcEvent, id: string): Promise<boolean> {
