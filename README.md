@@ -1,10 +1,9 @@
 # Changes in this fork
 
-Synced with upstream 0.0.36. Features that upstream now provides (multiple live sessions, context usage and cost updates, extension/skill command listing, extension errors and dialogs, session history replay) were dropped from this list.
+Synced with upstream 0.0.36 plus later upstream commits. Features that upstream now provides (multiple live sessions, context usage and cost updates, extension/skill command listing, extension errors and dialogs, session history replay, `session/resume`, `session/fork`) were dropped from this list.
 
 This fork adds behavior needed by multi-session ACP clients such as WebAgent:
 
-- Advertises the standard ACP `sessionCapabilities.resume` capability and implements `session/resume`: it reconnects to a stored Pi session and returns the same `configOptions`, `models`, `modes`, and `_meta` as `session/load`, but never replays the stored transcript as synthetic `session/update` messages. `session/load` is unchanged and still replays history. Resuming a session that is already live is idempotent: the existing Pi subprocess is reused and its current configuration is returned instead of being torn down and rebuilt.
 - Reports Pi's cumulative session token totals (`tokens.input/output/total` plus cache read/write) in the `session/prompt` response's `usage` field. That field is marked **UNSTABLE** by ACP, so it is omitted whenever pi cannot supply every required total.
 - Includes current context usage in the built-in `/session` output when Pi reports it, and reuses the stats it already read for the resulting `usage_update` instead of querying Pi twice.
 - Applies the global pi `enabledModels` order to advertised models and model config options, both on session creation/load and when models or config options are regenerated. Patterns follow pi's case-insensitive glob syntax (`*`, `?`, `[abc]`, no slash crossing) against both the full `provider/model` id and the bare model id, and invalid patterns are ignored instead of failing the session.
@@ -80,14 +79,12 @@ Expect some minor breaking changes.
   - Zed displays these failures in its styled error callout, separate from assistant output
 - Session persistence
   - pi stores its own sessions in `~/.pi/agent/sessions/...`
-  - `pi-acp` stores a small mapping file at `~/.pi/pi-acp/session-map.json` so `session/load` can reattach to a previous pi session file
-  - `session/resume` reattaches to the same stored pi session file and returns the session configuration without replaying the conversation history; `session/load` keeps its history replay
+  - `pi-acp` stores a small mapping file at `~/.pi/pi-acp/session-map.json` so `session/load` and `session/resume` can reattach to a previous pi session file
 - Slash commands
   - Lists pi's prompt templates, skill commands and extension commands, and passes them to pi, which expands or runs them
   - Adds a small set of built-in commands for headless/editor usage
 - Context window usage
-  - Reports pi's real context occupancy (`get_session_stats` → `contextUsage`) to the client as ACP `usage_update` after each turn, on `session/new` and `session/load`, and after a model switch
-  - Also reports pi's cumulative session token totals (`tokens.input/output/total` plus cache read/write) in the `session/prompt` response's `usage` field. That field is marked **UNSTABLE** by ACP, so it is omitted whenever pi cannot supply every required total
+  - Reports pi's real context occupancy (`get_session_stats` → `contextUsage`) to the client as ACP `usage_update` after each turn, on `session/new`, `session/load` and `session/resume`, and after a model switch
   - Requires a pi version whose `get_session_stats` response includes `contextUsage`; otherwise no usage is reported
   - Right after compaction pi may not have a trustworthy token count yet, so the client keeps the previous value until the next model response
   - Includes pi's cumulative session cost (`get_session_stats` → `cost`) as `cost` in USD, the currency pi prices its models in (omitted while it is zero, as in pi's footer)

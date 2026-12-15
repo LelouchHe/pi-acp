@@ -132,6 +132,8 @@ type SpawnParams = {
   piCommand?: string
   /** If set, pi will persist the session to this exact file (via `--session <path>`). */
   sessionPath?: string
+  /** If set, pi copies this session file into a new session with the given id (`--fork --session-id`). */
+  fork?: { sessionPath: string; sessionId: string }
   /** Trust project-local Pi settings and resources for this subprocess. */
   approveProject?: boolean
   /** Standard ACP MCP servers translated for Pi's built-in MCP support. */
@@ -146,11 +148,12 @@ function acpMcpBridgePath(): string {
 }
 
 export function buildPiArgs(
-  params: Pick<SpawnParams, 'sessionPath' | 'approveProject'> & { mcpBridgePath?: string }
+  params: Pick<SpawnParams, 'sessionPath' | 'approveProject' | 'fork'> & { mcpBridgePath?: string }
 ): string[] {
   const args = ['--mode', 'rpc', '--no-themes']
   if (params.approveProject) args.push('--approve')
   if (params.sessionPath) args.push('--session', params.sessionPath)
+  if (params.fork) args.push('--fork', params.fork.sessionPath, '--session-id', params.fork.sessionId)
   if (params.mcpBridgePath) args.push('--extension', params.mcpBridgePath)
   return args
 }
@@ -338,10 +341,7 @@ export class PiRpcProcess {
         const code = typeof e?.code === 'string' ? e.code : undefined
         if (code === 'E2BIG') throw e
         if (code === 'ENOENT') {
-          throw new PiRpcSpawnError(
-            `Could not start pi: executable not found (command: ${cmd}). Pi needs to be installed before it can run in ACP clients. Install it via \`npm install -g @earendil-works/pi-coding-agent\` or ensure \`pi\` is on your PATH. Then try again.`,
-            { code, cause: e }
-          )
+          throw new PiRpcSpawnError(piNotFoundMessage(cmd), { code, cause: e })
         }
 
         if (code === 'EACCES') {

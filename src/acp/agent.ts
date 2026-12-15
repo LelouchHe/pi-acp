@@ -17,6 +17,7 @@ import {
   type PromptRequest,
   type PromptResponse,
   type ResumeSessionRequest,
+  type ResumeSessionResponse,
   type SessionConfigOption,
   type SessionInfo,
   type SetSessionConfigOptionRequest,
@@ -25,6 +26,8 @@ import {
   type SetSessionModeResponse,
   type DeleteSessionRequest,
   type DeleteSessionResponse,
+  type ForkSessionRequest,
+  type ForkSessionResponse,
   type McpServer
 } from '@agentclientprotocol/sdk'
 import { getAuthMethods } from './auth.js'
@@ -32,13 +35,9 @@ import { SessionManager, toToolCallLocations, toToolKind, type PiAcpSession } fr
 import { translateAcpMcpServers, type PiMcpServerDefinitions } from './mcp.js'
 import { SessionStore } from './session-store.js'
 import type { FormElicitationSupport } from './extension-ui-form.js'
-import { PiRpcProcess } from '../pi-rpc/process.js'
+import { PiRpcProcess, PiRpcSpawnError } from '../pi-rpc/process.js'
 import { listPiSessions, findPiSession, readPiSessionTitle } from './pi-sessions.js'
-import {
-  displayedCustomMessageText,
-  normalizePiAssistantText,
-  normalizePiMessageText
-} from './translate/pi-messages.js'
+import { displayedCustomMessageText, piAssistantReplayChunks, normalizePiMessageText } from './translate/pi-messages.js'
 import { toolResultToText } from './translate/pi-tools.js'
 import {
   bashCommand,
@@ -176,9 +175,11 @@ export class PiAcpAgent implements ACPAgent {
   private readonly deletedSessionIds = new Map<string, 'pending' | 'complete'>()
   private readonly approveProject: boolean
   private readonly includeExtensionCommands: boolean
+  private readonly freshForks = new Set<string>()
 
   dispose(): void {
     this.sessions.disposeAll()
+    this.freshForks.clear()
   }
 
   // Remember recent session cwd and use it as the default filter.
@@ -476,7 +477,8 @@ export class PiAcpAgent implements ACPAgent {
           list: {},
           close: {},
           delete: {},
-          // Stable ACP capability (v1): reconnect to a stored session without replaying history.
+          fork: {},
+          // Reopens a session like `session/load`, but without replaying its history.
           resume: {}
         }
       }
@@ -716,6 +718,7 @@ export class PiAcpAgent implements ACPAgent {
 
   private async runPrompt(params: PromptRequest): Promise<PromptResponse> {
     const session = await this.restoreSession(params.sessionId)
+    this.freshForks.delete(params.sessionId)
 
     const { message, images } = promptToPiMessage(params.prompt)
 
@@ -1175,6 +1178,7 @@ export class PiAcpAgent implements ACPAgent {
   }
 
   async closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
+    this.freshForks.delete(params.sessionId)
     this.sessions.close(params.sessionId)
     return {}
   }
@@ -1215,16 +1219,36 @@ export class PiAcpAgent implements ACPAgent {
   }
 
   async loadSession(params: LoadSessionRequest): Promise<LoadSessionResponse> {
+    return this.reopenSession(params, { replayHistory: true })
+  }
+
+  async resumeSession(params: ResumeSessionRequest): Promise<ResumeSessionResponse> {
+    return this.reopenSession(params, { replayHistory: false })
+  }
+
+  private async reopenSession(
+    params: LoadSessionRequest | ResumeSessionRequest,
+    opts: { replayHistory: boolean }
+  ): Promise<LoadSessionResponse> {
     this.assertSessionNotDeleted(params.sessionId)
     if (!isAbsolute(params.cwd)) {
       throw RequestError.invalidParams(`cwd must be an absolute path: ${params.cwd}`)
     }
-    const mcpServers = toPiMcpServerDefinitions(params.mcpServers)
+    const mcpServers = toPiMcpServerDefinitions(params.mcpServers ?? [])
 
-    // If the client is re-loading a session that is already active, tear down the existing
-    // pi subprocess so we can start fresh and re-advertise commands reliably.
-    // (Some clients may call session/load when restoring from history.)
-    this.sessions.close(params.sessionId)
+    // A restore already under way (e.g. after pi crashed) was started with another request's
+    // options; let it finish so this request's apply.
+    await this.restoringSessions.get(params.sessionId)?.catch(() => {})
+
+    // Resuming a session whose pi is still running reattaches to it, keeping any turn in progress,
+    // and so does the first load of a just-forked session, whose pi already runs on the new file.
+    // Otherwise tear down the existing pi subprocess so we can start fresh and re-advertise
+    // commands reliably. (Some clients may call session/load when restoring from history.)
+    const freshFork = this.freshForks.delete(params.sessionId)
+    const live = this.sessions.maybeGet(params.sessionId)
+    const reattach =
+      (!opts.replayHistory || freshFork) && live !== undefined && !live.isClosed && live.cwd === params.cwd
+    if (!reattach) this.sessions.close(params.sessionId)
 
     this.lastSessionCwd = params.cwd
 
@@ -1234,24 +1258,27 @@ export class PiAcpAgent implements ACPAgent {
     }
 
     const enableSkillCommands = getEnableSkillCommands(params.cwd)
-    const session = await this.restoreSession(params.sessionId, {
-      cwd: params.cwd,
-      mcpServers,
-      announce: false
-    })
+    const session =
+      reattach && live
+        ? live
+        : await this.restoreSession(params.sessionId, {
+            cwd: params.cwd,
+            mcpServers,
+            announce: false
+          })
     const proc = session.proc
     let configuration: Awaited<ReturnType<typeof getSessionConfiguration>>
     try {
       configuration = await getSessionConfiguration(proc)
     } catch (err) {
-      this.closeIfCurrent(session)
+      if (!reattach) this.closeIfCurrent(session)
       throw err
     }
     this.assertSessionNotDeleted(params.sessionId)
     const { configOptions, models, modes } = configuration
 
-    // Replay full conversation history. A session left unannounced would never show output, so a
-    // failure here closes it.
+    // Replay full conversation history (session/load only). A session left unannounced would never
+    // show output, so a failure here closes it.
     try {
       this.store.upsert({
         sessionId: params.sessionId,
@@ -1259,7 +1286,8 @@ export class PiAcpAgent implements ACPAgent {
         sessionFile: stored.sessionFile
       })
 
-      const data = (await proc.getMessages()) as any
+      // `session/load` replays the full conversation history; `session/resume` must not.
+      const data = opts.replayHistory ? ((await proc.getMessages()) as any) : null
       const messages = Array.isArray(data?.messages) ? data.messages : []
       // A toolResult message carries only the output; the call's arguments live on the assistant
       // message's toolCall block with the same id. Keep them so replayed tool calls show what ran.
@@ -1295,14 +1323,10 @@ export class PiAcpAgent implements ACPAgent {
               toolInputs.set(block.id, block.arguments)
             }
           }
-          const text = normalizePiAssistantText(m?.content)
-          if (text) {
+          for (const { sessionUpdate, text } of piAssistantReplayChunks(m?.content)) {
             await this.conn.sessionUpdate({
               sessionId: session.sessionId,
-              update: {
-                sessionUpdate: 'agent_message_chunk',
-                content: { type: 'text', text }
-              }
+              update: { sessionUpdate, content: { type: 'text', text } }
             })
           }
         }
@@ -1422,57 +1446,95 @@ export class PiAcpAgent implements ACPAgent {
     return response
   }
 
-  async resumeSession(params: ResumeSessionRequest) {
+  async unstable_forkSession(params: ForkSessionRequest): Promise<ForkSessionResponse> {
     if (!isAbsolute(params.cwd)) {
       throw RequestError.invalidParams(`cwd must be an absolute path: ${params.cwd}`)
     }
-    const mcpServers = toPiMcpServerDefinitions(params.mcpServers ?? [])
-
-    this.lastSessionCwd = params.cwd
-
-    // Unlike session/load, resume must not replay history. It also must not tear down a
-    // session that is already live: restoreSession returns the live session untouched, so
-    // resuming again only re-reads and returns its current configuration.
-    const alreadyLive = this.sessions.maybeGet(params.sessionId)
-    const session = await this.restoreSession(params.sessionId, {
-      cwd: params.cwd,
-      mcpServers
-    })
-    const reusedLive = session === alreadyLive
-    const proc = session.proc
-
-    let configuration: Awaited<ReturnType<typeof getSessionConfiguration>>
-    try {
-      configuration = await getSessionConfiguration(proc)
-    } catch (err) {
-      if (!reusedLive) this.closeIfCurrent(session)
-      throw err
+    const source = this.findStoredSession(params.sessionId)
+    if (!source) throw RequestError.invalidParams(`Unknown sessionId: ${params.sessionId}`)
+    const sourceDir = realpathOrNull(source.cwd)
+    if (!sourceDir || sourceDir !== realpathOrNull(params.cwd)) {
+      throw RequestError.invalidParams('A session can only be forked within its own project directory')
     }
-    const { configOptions, models, modes } = configuration
+    // pi writes a session's file with its first reply.
+    if (!existsSync(source.sessionFile)) {
+      throw RequestError.invalidParams('This session has nothing to fork yet; send a prompt first')
+    }
 
-    // A live session already advertised its commands; re-sending them would make resume
-    // non-idempotent. A freshly restored session (including one replacing a crashed process)
-    // still needs them, exactly like load.
-    if (!reusedLive) {
+    // pi copies the file itself before it loads extensions, so the source session is
+    // never opened by a second process. The new process then serves the fork.
+    const before = readFileSync(source.sessionFile)
+    const mcpServers = toPiMcpServerDefinitions(params.mcpServers ?? [])
+    const forkId = crypto.randomUUID()
+    let proc: PiRpcProcess | null = null
+    let forkFile: string | null = null
+    try {
+      proc = await PiRpcProcess.spawn({
+        cwd: params.cwd,
+        fork: { sessionPath: source.sessionFile, sessionId: forkId },
+        piCommand: process.env.PI_ACP_PI_COMMAND,
+        ...(Object.keys(mcpServers).length > 0 ? { mcpServers } : {}),
+        ...(this.approveProject ? { approveProject: true } : {})
+      })
+      const state = (await proc.getState()) as { sessionId?: unknown; sessionFile?: unknown } | null
+      forkFile = typeof state?.sessionFile === 'string' ? state.sessionFile : null
+      if (state?.sessionId !== forkId || !forkFile || forkFile === source.sessionFile) {
+        throw new Error('pi did not create the forked session')
+      }
+      const availableModels = (await proc.getAvailableModels()) as { models?: unknown } | null
+      // As in session/new, pi without models is effectively unauthenticated.
+      if (!Array.isArray(availableModels?.models) || availableModels.models.length === 0) {
+        throw RequestError.authRequired(
+          { authMethods: getAuthMethods() },
+          'Configure an API key or log in with an OAuth provider.'
+        )
+      }
+      const configuration = await getSessionConfiguration(proc, { state, availableModels })
+      if (!readFileSync(source.sessionFile).equals(before)) {
+        throw new Error('The session changed while it was being forked; try again once it is idle')
+      }
+
+      // The fork is registered under the client's cwd so its first session/load reattaches.
+      this.store.upsert({ sessionId: forkId, cwd: params.cwd, sessionFile: forkFile })
+      const session = this.sessions.getOrCreate(forkId, {
+        cwd: params.cwd,
+        mcpServers,
+        conn: this.conn,
+        proc,
+        formElicitation: this.clientFormElicitation
+      })
+      this.freshForks.add(forkId)
+      this.lastSessionCwd = params.cwd
+
+      // As for session/new, the client knows the session once the response is sent. A client that
+      // loads the fork next gets its history then; one that prompts right away still sees output.
       const enableSkillCommands = getEnableSkillCommands(params.cwd)
-
       setTimeout(() => {
+        session.announce()
         void (async () => {
           await session.publishContextUsage()
-          await this.publishAvailableCommands(session.sessionId, await listPiCommands(proc), enableSkillCommands)
+          await this.publishAvailableCommands(forkId, await listPiCommands(session.proc), enableSkillCommands)
         })()
       }, 0)
-    }
-
-    return {
-      configOptions,
-      models,
-      modes,
-      _meta: {
-        piAcp: {
-          startupInfo: null
+      return { sessionId: forkId, ...configuration }
+    } catch (e: unknown) {
+      proc?.dispose()
+      // pi may have written the fork before the step that failed reported its file.
+      const written = forkFile ?? findPiSession(forkId)?.sessionFile
+      if (written && written !== source.sessionFile) {
+        try {
+          unlinkSync(written)
+        } catch {
+          // the fork may not have been written yet
         }
       }
+      this.store.delete(forkId)
+      if (e instanceof RequestError) throw e
+      const authRequired = maybeAuthRequiredError(e)
+      if (authRequired) throw authRequired
+      const message = e instanceof Error ? e.message : String(e)
+      if (e instanceof PiRpcSpawnError) throw RequestError.internalError({ code: e.code }, message)
+      throw RequestError.internalError({}, message)
     }
   }
 
@@ -1660,6 +1722,14 @@ async function getThinkingState(
       name: `Thinking: ${id}`,
       description: null
     }))
+  }
+}
+
+function realpathOrNull(path: string): string | null {
+  try {
+    return realpathSync(path)
+  } catch {
+    return null
   }
 }
 
