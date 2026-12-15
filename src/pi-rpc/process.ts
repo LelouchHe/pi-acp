@@ -169,6 +169,7 @@ export class PiRpcProcess {
   private readonly stderrTail: string[] = []
   private terminalError: Error | null = null
   private exitHandlers: Array<(error: Error) => void> = []
+  private windowsTreeStopUnconfirmed = false
 
   private constructor(child: ChildProcessWithoutNullStreams) {
     this.child = child
@@ -446,13 +447,14 @@ export class PiRpcProcess {
 
   /** Send SIGTERM, escalate to SIGKILL, and report whether the child exited in time. */
   async terminateAndWait(termTimeoutMs = 1_000, killTimeoutMs = 1_000): Promise<boolean> {
-    if (this.hasExited()) return true
+    if (this.hasExited()) return process.platform !== 'win32' || !this.windowsTreeStopUnconfirmed
 
     if (process.platform === 'win32') {
       if ((await this.killTreeOnWindows(termTimeoutMs)) && (await this.waitForExit(termTimeoutMs))) return true
       if ((await this.killTreeOnWindows(killTimeoutMs)) && (await this.waitForExit(killTimeoutMs))) return true
       // A wrapper-only kill can exit while the Pi descendant survives; report failure so callers keep session data.
       this.sendSignal('SIGKILL')
+      this.windowsTreeStopUnconfirmed = true
       return false
     }
 

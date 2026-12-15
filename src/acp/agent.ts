@@ -58,7 +58,7 @@ import { toPromptError } from './prompt-error.js'
 import { isAbsolute } from 'node:path'
 import { existsSync, readFileSync, realpathSync, readdirSync, unlinkSync } from 'node:fs'
 import type { AvailableCommand } from '@agentclientprotocol/sdk'
-import { join, dirname } from 'node:path'
+import { join, dirname, resolve as resolvePath } from 'node:path'
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import crossSpawn from 'cross-spawn'
 import { getPiCommand, resolvePiCommand, shouldUseShellForPiCommand } from '../pi-rpc/command.js'
@@ -176,10 +176,13 @@ export class PiAcpAgent implements ACPAgent {
   private readonly approveProject: boolean
   private readonly includeExtensionCommands: boolean
   private readonly freshForks = new Set<string>()
+  private readonly forkMcpServers = new Map<string, string>()
+  private readonly pendingForks = new Map<string, Promise<void>>()
 
   dispose(): void {
     this.sessions.disposeAll()
     this.freshForks.clear()
+    this.forkMcpServers.clear()
   }
 
   // Remember recent session cwd and use it as the default filter.
@@ -1245,17 +1248,23 @@ export class PiAcpAgent implements ACPAgent {
     // Otherwise tear down the existing pi subprocess so we can start fresh and re-advertise
     // commands reliably. (Some clients may call session/load when restoring from history.)
     const freshFork = this.freshForks.delete(params.sessionId)
+    const forkServersKey = this.forkMcpServers.get(params.sessionId)
+    this.forkMcpServers.delete(params.sessionId)
     const live = this.sessions.maybeGet(params.sessionId)
+    const forkMcpMatches = freshFork === true && forkServersKey === mcpServersKey(mcpServers)
     const reattach =
-      (!opts.replayHistory || freshFork) && live !== undefined && !live.isClosed && live.cwd === params.cwd
-    if (!reattach) this.sessions.close(params.sessionId)
-
-    this.lastSessionCwd = params.cwd
+      live !== undefined &&
+      !live.isClosed &&
+      sameDirectory(live.cwd, params.cwd) &&
+      (!opts.replayHistory || forkMcpMatches)
 
     const stored = this.findStoredSession(params.sessionId)
     if (!stored) {
       throw RequestError.invalidParams(`Unknown sessionId: ${params.sessionId}`)
     }
+    if (!reattach) this.sessions.close(params.sessionId)
+
+    this.lastSessionCwd = params.cwd
 
     const enableSkillCommands = getEnableSkillCommands(params.cwd)
     const session =
@@ -1447,6 +1456,7 @@ export class PiAcpAgent implements ACPAgent {
   }
 
   async unstable_forkSession(params: ForkSessionRequest): Promise<ForkSessionResponse> {
+    this.assertSessionNotDeleted(params.sessionId)
     if (!isAbsolute(params.cwd)) {
       throw RequestError.invalidParams(`cwd must be an absolute path: ${params.cwd}`)
     }
@@ -1468,6 +1478,11 @@ export class PiAcpAgent implements ACPAgent {
     const forkId = crypto.randomUUID()
     let proc: PiRpcProcess | null = null
     let forkFile: string | null = null
+    let forkDone!: () => void
+    const forkPromise = new Promise<void>(resolve => {
+      forkDone = resolve
+    })
+    this.pendingForks.set(forkId, forkPromise)
     try {
       proc = await PiRpcProcess.spawn({
         cwd: params.cwd,
@@ -1477,10 +1492,11 @@ export class PiAcpAgent implements ACPAgent {
         ...(this.approveProject ? { approveProject: true } : {})
       })
       const state = (await proc.getState()) as { sessionId?: unknown; sessionFile?: unknown } | null
-      forkFile = typeof state?.sessionFile === 'string' ? state.sessionFile : null
-      if (state?.sessionId !== forkId || !forkFile || forkFile === source.sessionFile) {
+      const reportedFile = typeof state?.sessionFile === 'string' ? state.sessionFile : null
+      if (state?.sessionId !== forkId || !reportedFile || reportedFile === source.sessionFile) {
         throw new Error('pi did not create the forked session')
       }
+      forkFile = reportedFile
       const availableModels = (await proc.getAvailableModels()) as { models?: unknown } | null
       // As in session/new, pi without models is effectively unauthenticated.
       if (!Array.isArray(availableModels?.models) || availableModels.models.length === 0) {
@@ -1504,6 +1520,7 @@ export class PiAcpAgent implements ACPAgent {
         formElicitation: this.clientFormElicitation
       })
       this.freshForks.add(forkId)
+      this.forkMcpServers.set(forkId, mcpServersKey(mcpServers))
       this.lastSessionCwd = params.cwd
 
       // As for session/new, the client knows the session once the response is sent. A client that
@@ -1518,23 +1535,42 @@ export class PiAcpAgent implements ACPAgent {
       }, 0)
       return { sessionId: forkId, ...configuration }
     } catch (e: unknown) {
-      proc?.dispose()
-      // pi may have written the fork before the step that failed reported its file.
+      let stopped = true
+      if (proc) {
+        try {
+          stopped =
+            typeof proc.terminateAndWait === 'function'
+              ? await proc.terminateAndWait(1_000, 1_000)
+              : (proc.dispose?.(), true)
+        } catch {
+          stopped = false
+        }
+        if (stopped) proc.dispose?.()
+        else this.recordFailedStop(forkId, proc)
+      }
+      // Only clean up a file this fork proved it created (or one discoverable under the fork ID).
       const written = forkFile ?? findPiSession(forkId)?.sessionFile
-      if (written && written !== source.sessionFile) {
+      if (stopped && written && written !== source.sessionFile) {
         try {
           unlinkSync(written)
         } catch {
           // the fork may not have been written yet
         }
+      } else if (!stopped && written) {
+        this.retainPendingSessionFile(forkId, written)
       }
       this.store.delete(forkId)
+      this.freshForks.delete(forkId)
+      this.forkMcpServers.delete(forkId)
       if (e instanceof RequestError) throw e
       const authRequired = maybeAuthRequiredError(e)
       if (authRequired) throw authRequired
       const message = e instanceof Error ? e.message : String(e)
       if (e instanceof PiRpcSpawnError) throw RequestError.internalError({ code: e.code }, message)
       throw RequestError.internalError({}, message)
+    } finally {
+      this.pendingForks.delete(forkId)
+      forkDone()
     }
   }
 
@@ -1557,6 +1593,9 @@ export class PiAcpAgent implements ACPAgent {
   }
 
   private async deleteSessionNow(sessionId: string): Promise<void> {
+    await this.pendingForks.get(sessionId)
+    this.freshForks.delete(sessionId)
+    this.forkMcpServers.delete(sessionId)
     let stored: ReturnType<SessionStore['get']> = null
     let storeLookupError: unknown
     try {
@@ -1723,6 +1762,30 @@ async function getThinkingState(
       description: null
     }))
   }
+}
+
+function sameDirectory(a: string, b: string): boolean {
+  if (typeof a !== 'string' || typeof b !== 'string') return a === b
+  const ra = realpathOrNull(a)
+  const rb = realpathOrNull(b)
+  if (ra && rb) return ra === rb
+  return resolvePath(a) === resolvePath(b)
+}
+
+function mcpServersKey(servers: PiMcpServerDefinitions): string {
+  const stable = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(stable)
+    if (value && typeof value === 'object') {
+      const record = value as Record<string, unknown>
+      return Object.fromEntries(
+        Object.keys(record)
+          .sort()
+          .map(key => [key, stable(record[key])])
+      )
+    }
+    return value
+  }
+  return JSON.stringify(stable(servers))
 }
 
 function realpathOrNull(path: string): string | null {
