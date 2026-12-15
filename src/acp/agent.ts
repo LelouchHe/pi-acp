@@ -722,6 +722,7 @@ export class PiAcpAgent implements ACPAgent {
   private async runPrompt(params: PromptRequest): Promise<PromptResponse> {
     const session = await this.restoreSession(params.sessionId)
     this.freshForks.delete(params.sessionId)
+    this.forkMcpServers.delete(params.sessionId)
 
     const { message, images } = promptToPiMessage(params.prompt)
 
@@ -1182,6 +1183,7 @@ export class PiAcpAgent implements ACPAgent {
 
   async closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
     this.freshForks.delete(params.sessionId)
+    this.forkMcpServers.delete(params.sessionId)
     this.sessions.close(params.sessionId)
     return {}
   }

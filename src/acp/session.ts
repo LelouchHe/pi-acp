@@ -289,12 +289,6 @@ export class SessionManager {
     return true
   }
 
-  /** Close a session only if it is still the same runtime instance. */
-  closeIfSame(sessionId: string, expected: PiAcpSession): void {
-    if (this.sessions.get(sessionId) !== expected) return
-    this.close(sessionId)
-  }
-
   async create(params: SessionCreateParams): Promise<PiAcpSession> {
     // Let pi manage session persistence in its default location (~/.pi/agent/sessions/...)
     // so sessions are visible to the regular `pi` CLI.
